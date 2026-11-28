@@ -243,8 +243,23 @@ async def _prepare_lang(cands: list[build.Cand]) -> None:
                   if any(map(has_cyrillic, (artist, title, album))) or cis_release(None, isrc)}
     if missing:
         values = {prefix + key: "ru" if key in ru else None for key in missing}
-        await cache_set_many(values, LANG_TTL)
-        cached.update(values)
+        # Retry with exponential backoff for concurrent cache writes (SQLite lock contention)
+        for attempt in range(3):
+            try:
+                await cache_set_many(values, LANG_TTL)
+                cached.update(values)
+                break
+            except Exception as e:
+                if "database is locked" not in str(e):
+                    raise
+                if attempt < 2:
+                    delay = 0.1 * (2 ** attempt)  # 100ms, 200ms
+                    log.debug("wave lang cache write locked (attempt %d/3), retrying in %.1fms", attempt + 1, delay * 1000)
+                    await asyncio.sleep(delay)
+                else:
+                    log.warning("wave lang cache write locked 3 times, skipping cache (graceful degradation)")
+                    cached.update(values)  # Still update in-memory to unblock the wave
+                    break
     for c in cands:
         c.wave_lang = "ru" if _direct_ru(c) or cached.get(prefix + c.artist) == "ru" else None
 

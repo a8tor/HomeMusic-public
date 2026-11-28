@@ -822,12 +822,31 @@ def _discovery_gen(rt: Runtime, source: str, load: Callable[[WaveFilters], Await
             out: list[CatalogTrack] = []
             seen: set[str] = set()
             albums: set[tuple[str, str]] = set()
+            rejected = {"key": 0, "fp": 0, "heard": 0, "seen": 0, "existing": 0, "artist_max": 0, "album": 0}
             for t in tracks:
                 key, fp = artist_key(t.artist), fingerprint(t.artist, t.title)
                 album = ("", t.album_ref) if t.album_ref else (
                     artist_key(t.album_artist or t.artist), (t.album_title or "").casefold())
-                if (not key or not fp or fp in heard or fp in seen or t.ref in existing
-                        or in_pool.get(key, 0) >= DISCOVERY_ARTIST_MAX or (album[1] and album in albums)):
+                if not key:
+                    rejected["key"] += 1
+                    continue
+                if not fp:
+                    rejected["fp"] += 1
+                    continue
+                if fp in heard:
+                    rejected["heard"] += 1
+                    continue
+                if fp in seen:
+                    rejected["seen"] += 1
+                    continue
+                if t.ref in existing:
+                    rejected["existing"] += 1
+                    continue
+                if in_pool.get(key, 0) >= DISCOVERY_ARTIST_MAX:
+                    rejected["artist_max"] += 1
+                    continue
+                if album[1] and album in albums:
+                    rejected["album"] += 1
                     continue
                 seen.add(fp)
                 in_pool[key] = in_pool.get(key, 0) + 1
@@ -835,6 +854,7 @@ def _discovery_gen(rt: Runtime, source: str, load: Callable[[WaveFilters], Await
                 out.append(t)
                 if len(out) >= POOL_LOW:
                     break
+            log.debug("wave: discovery %s fetched %d tracks, kept %d, rejected: %s", source, len(tracks), len(out), rejected)
             return out
         except Exception as e:
             log.warning("wave: filter discovery (%s) failed: %r", source, e)
