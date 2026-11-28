@@ -606,9 +606,11 @@ class DiscoveryCursor:
 
 
 async def _discovery_page(st: State, source: str, query: str, start: int, limit: int, fetch, key) -> list:
-    cursor = st.discovery_cursors.setdefault(f"{source}:{query}", DiscoveryCursor(start))
+    cursor_key = f"{source}:{query}"
+    cursor = st.discovery_cursors.setdefault(cursor_key, DiscoveryCursor(start))
     if cursor.done or cursor.attempts >= DISCOVERY_MAX_PAGES:
         cursor.done = True
+        log.debug("wave: discovery cursor %s exhausted (done=%s attempts=%d)", cursor_key, cursor.done, cursor.attempts)
         return []
     cursor.attempts += 1
     try:
@@ -620,6 +622,7 @@ async def _discovery_page(st: State, source: str, query: str, start: int, limit:
         return []
     items = items[:limit]
     fresh = cursor.advance([key(item) for item in items], nxt)
+    log.debug("wave: discovery %s attempt %d returned %d items, %d fresh", cursor_key, cursor.attempts, len(items), len(fresh))
     out = []
     for item in items:
         if key(item) in fresh:
@@ -924,22 +927,29 @@ async def absorb(rt: Runtime, results: list[build.GenResult]) -> int:
         if r.error:
             g["error"], g["off"] = r.error, r.off
     merged = build.merge(results)
+    log.debug("wave: absorb merged %d candidates from %d sources", len(merged), len(results))
     by_fp = {fp_of(c): c for pool in (st.pool, st.pool_relaxed) for c in pool.values()}
     known = st.known_fps()
     fresh: dict[str, build.Cand] = {}
+    duplicates = 0
     for c in merged.values():
         fp = fp_of(c)
         if (have := by_fp.get(fp)) is not None:
             for g, pos in c.gens.items():
                 have.gens[g] = min(have.gens.get(g, pos), pos)
             have.score = build.score(have, weights(), p)
+            duplicates += 1
         elif fp not in known:
             fresh[c.track.ref] = c
+    log.debug("wave: absorb %d duplicates in pool, %d fresh candidates", duplicates, len(fresh))
     if not fresh:
         return 0
     await build.link_library(fresh)
     cfg = get_settings().cfg.mixes
+    blocked = sum(1 for c in fresh.values() if rt.blocked and rt.blocked(c))
+    not_kept = sum(1 for c in fresh.values() if not build.keep(c, p, cfg))
     kept = [c for c in fresh.values() if not (rt.blocked and rt.blocked(c)) and build.keep(c, p, cfg)]
+    log.debug("wave: absorb blocked %d, keep_check rejected %d, keeping %d", blocked, not_kept, len(kept))
     await wf.prepare(kept, st.filters)
     await _fetch_energy(st, kept)
     if not isinstance(p, V2Profile):
@@ -2118,6 +2128,7 @@ async def _hand_out(sid: str, rt: Runtime, queued: list[str], first: build.Cand 
     assert rt.profile is not None
     st = rt.state
     active = wf.active(st.filters)
+    log.debug("wave %s: _hand_out pool_size=%d filters_active=%s", sid, len(st.pool), active)
     if isinstance(rt.profile, V2Profile):
         cfg = get_settings().cfg.mixes
         for ref, c in list(st.pool.items()):
@@ -2129,19 +2140,39 @@ async def _hand_out(sid: str, rt: Runtime, queued: list[str], first: build.Cand 
     keep: list[str] = []
     kept: list[build.Cand] = []
     seen = set(st.heard)
+    queued_rejected = 0
     for ref in queued:
         c = _match_out(st, ref)
         if c is None:
+            queued_rejected += 1
             continue
         fp = fp_of(c)
         if (fp in seen or _disliked(c, rt.profile) or ref in st.nofile or c.track.ref in st.nofile
                 or fp in st.no_file_fps or ref in st.skipped_refs or _skipped(st, c, fp)
                 or (cfg is not None and not build.keep(c, rt.profile, cfg))
                 or not wf.matches(c, _first_filters(c, st.filters), energy=st.energy)):
+            queued_rejected += 1
+            if log.isEnabledFor(logging.DEBUG):
+                reason = "unknown"
+                if fp in seen:
+                    reason = "already_heard"
+                elif _disliked(c, rt.profile):
+                    reason = "disliked"
+                elif ref in st.nofile or c.track.ref in st.nofile or fp in st.no_file_fps:
+                    reason = "no_file"
+                elif ref in st.skipped_refs or _skipped(st, c, fp):
+                    reason = "skipped"
+                elif cfg is not None and not build.keep(c, rt.profile, cfg):
+                    reason = "v2_keep_check"
+                elif not wf.matches(c, _first_filters(c, st.filters), energy=st.energy):
+                    reason = "filters"
+                log.debug("wave %s: queued %s rejected: %s", sid, ref, reason)
             continue
         seen.add(fp)
         keep.append(ref)
         kept.append(c)
+    if queued_rejected:
+        log.debug("wave %s: queued %d kept %d rejected %d", sid, len(queued), len(kept), queued_rejected)
     n = (1 if first_only else BATCH) - len(kept)
     values: dict[str, float] = {}
     now = time.time()
@@ -2167,13 +2198,19 @@ async def _hand_out(sid: str, rt: Runtime, queued: list[str], first: build.Cand 
                                                   or (time.monotonic() < deadline and _can_probe(rt, c)))
 
     preferred = first
+    pick_round = 0
     while len(added) < n:
+        pick_round += 1
         extras = pick(st, rt.profile, rt.mode, vectors, n=n - len(added), first=preferred, values=values,
                       prefix=(*kept, *added), eligible=eligible)
+        log.debug("wave %s: pick round %d returned %d candidates (need %d more)", sid, pick_round, len(extras), n - len(added))
         if not extras:
+            log.debug("wave %s: pick exhausted (pool_size=%d)", sid, len(st.pool))
             break
         attempted.update(c.track.ref for c in extras)
-        added.extend(await _probe_full(rt, extras, deadline=deadline, confirmed=confirmed_first))
+        probed = await _probe_full(rt, extras, deadline=deadline, confirmed=confirmed_first)
+        log.debug("wave %s: probe confirmed %d of %d", sid, len(probed), len(extras))
+        added.extend(probed)
         preferred = None
     # A confirmed preview (including one previously reported by a client) cannot survive the handout.
     queued_ok = [(ref, c) for ref, c in zip(keep, kept) if not _known_preview(st, c)]
