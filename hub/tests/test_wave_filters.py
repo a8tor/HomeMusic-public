@@ -56,7 +56,7 @@ async def test_artist_tag_infers_language_from_cached_metadata(env, monkeypatch,
     monkeypatch.setattr(wave.sources, "lastfm_configured", lambda: True)
     remote = AsyncMock(side_effect=AssertionError("warm cache must not call Last.fm"))
     monkeypatch.setattr(wave.sources, "lastfm_artist_tags", remote)
-    artist = "P. I. Tchaikovsky"
+    artist = "Foreign Orchestra"  # No independent repertoire evidence in this Last.fm test.
     await cache_set(wave.sources.lastfm_artist_tags_cache_key(artist), ["classical", tag], 60)
     for lang in ("ru", "foreign"):
         candidate = Cand(tr(8310, artist=artist).model_copy(update={"title": "Swan Lake"}), familiar=False)
@@ -416,6 +416,69 @@ async def test_lastfm_discovery_caps_unique_artists_across_genres(env, monkeypat
     assert [c.args[0] for c in top.await_args_list] == ["72"] * wave.DISCOVERY_LASTFM_ARTISTS
 
 
+async def test_ru_composer_discovery_without_lastfm(env, monkeypatch):
+    fake_sources(monkeypatch, [])
+    work = tr(8961, "Foreign Orchestra").model_copy(update={"title": "Tchaikovsky: Swan Lake"})
+    unrelated = tr(8962, "Foreign Soloist").model_copy(update={"title": "Swan Lake", "genre": "Classical"})
+    crossover = tr(8963, "Another Soloist").model_copy(update={
+        "title": "Tchaikovsky: Dance Remix", "genre": "Electronic / Classical",
+    })
+    active = peak = 0
+
+    async def search(query, *, kinds, limit):
+        nonlocal active, peak
+        assert kinds == ("track",)
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0)
+            return SearchResults(tracks=[work, unrelated, crossover] if query == "Tchaikovsky" else [])
+        finally:
+            active -= 1
+
+    lookup = AsyncMock(side_effect=search)
+    monkeypatch.setattr(svc.deezer, "search", lookup)
+    response = await env["client"].post("/api/wave/start", json={"filters": {"genres": ["classical"], "lang": "ru"}})
+    assert response.status_code == 200, response.text
+    start = response.json()
+    await wave.settle(start["session_id"])
+    assert [t["ref"] for t in start["tracks"]] == [work.ref]
+    state = wave._rt[start["session_id"]].state
+    assert unrelated.ref not in (state.pool.keys() | state.pool_relaxed.keys())
+    assert crossover.ref not in state.pool and crossover.ref in state.pool_relaxed
+    queries = [c for c in lookup.await_args_list if c.args[0] in wf.RU_COMPOSER_QUERIES]
+    assert len(queries) == 9 and all(c.kwargs["limit"] == 4 for c in queries)
+    assert peak == 3
+    for filters in (WaveFilters(genres=["classical"]), WaveFilters(genres=["rock"], lang="ru")):
+        assert "ru_composers" not in wave._discovery_loaders(filters)
+
+
+async def test_ru_composer_metadata_requires_credits_and_respects_album_genre(env, monkeypatch):
+    def candidate(n, **metadata):
+        return Cand(tr(n, "Foreign Orchestra").model_copy(update={"title": "Symphony"} | metadata))
+
+    credit = candidate(8964, artists=["Foreign Orchestra", "С. В. Рахманинов"])
+    album = candidate(8965, album_title="Nikolai Rimsky–Korsakov: Scheherazade")
+    incidental = candidate(8966, title="Tribute to Glinka: Symphony", genre="Classical")
+    cached_conflict = candidate(8967, title="Glinka: Song", genre="Classical", album_ref="dz:967")
+    remote_conflict = candidate(8968, title="Sviridov: Song", album_ref="dz:968")
+    await cache_set("dz:album:967", {"genre": "Rock"}, 60)
+    get_album = AsyncMock(return_value=svc.deezer.album.model_copy(update={"genre": "Hip Hop"}))
+    monkeypatch.setattr(svc.deezer, "get_album", get_album)
+    filters = WaveFilters(genres=["classical"], lang="ru")
+    await wf.prepare([credit, album, incidental, cached_conflict, remote_conflict], filters)
+    assert matches(credit, filters) and matches(album, filters)
+    assert not matches(incidental, filters)
+    assert not matches(cached_conflict, filters) and track_genres(cached_conflict) == {"rock"}
+    assert not matches(remote_conflict, filters) and track_genres(remote_conflict) == {"hiphop"}
+    get_album.assert_awaited_once_with("968")
+
+    rock = candidate(8969, title="Glinka: Song", genre="Rock")
+    rock_ru = WaveFilters(genres=["rock"], lang="ru")
+    await wf.prepare([rock], rock_ru)
+    assert detect_lang(rock) == "foreign" and not matches(rock, rock_ru)
+
+
 async def test_ru_discovery_prefers_targeted_sources_and_checks_their_results(env, monkeypatch):
     fake_sources(monkeypatch, [])
     filters = {"lang": "ru", "genres": ["classical", "hiphop"]}
@@ -456,7 +519,8 @@ async def test_ru_discovery_prefers_targeted_sources_and_checks_their_results(en
     assert [t["ref"] for t in batch["add"]] == [hiphop.ref]
     assert batch["filter_relaxed"] == []
     assert [c.args[0] for c in names.await_args_list] == ["russian classical", "russian hip hop"]
-    queries = [c for c in lookup.await_args_list if c.kwargs["kinds"] == ("track",)]
+    queries = [c for c in lookup.await_args_list if c.kwargs["kinds"] == ("track",)
+               and c.args[0] not in wf.RU_COMPOSER_QUERIES]
     assert [c.args[0] for c in queries] == [
         "russian classical", "русская классическая музыка", "russian hip hop", "русский рэп"]
     assert sum(c.kwargs["limit"] for c in queries) == 2 * wave.POOL_LOW

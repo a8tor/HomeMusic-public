@@ -589,6 +589,32 @@ async def _discovery_deezer(filters: WaveFilters) -> list[CatalogTrack]:
     return [t for batch in batches for t in batch]
 
 
+async def _discovery_ru_composers(filters: WaveFilters) -> list[CatalogTrack]:
+    client = svc.deezer
+    if client is None or not wf.russian_classical(filters):
+        return []
+    semaphore = asyncio.Semaphore(3)
+    tracks: dict[str, CatalogTrack] = {}
+
+    async def search(name: str) -> None:
+        async with semaphore:
+            try:
+                hits = (await client.search(name, kinds=("track",), limit=4)).tracks
+            except Exception as e:
+                log.warning("wave: filter discovery (Deezer composer %s) failed: %r", name, e)
+                return
+            for track in hits[:4]:
+                if wf.has_ru_composer(track):
+                    tracks.setdefault(track.ref, track)
+
+    try:
+        async with asyncio.timeout(3.0):
+            await asyncio.gather(*(search(name) for name in wf.RU_COMPOSER_QUERIES))
+    except TimeoutError:
+        log.debug("wave: Deezer composer discovery reached its time budget")
+    return list(tracks.values())
+
+
 async def _discovery_chart(filters: WaveFilters) -> list[CatalogTrack]:
     client = svc.deezer
     if client is None:
@@ -654,6 +680,8 @@ def _discovery_loaders(filters: WaveFilters) -> dict[str, Callable[[WaveFilters]
     loaders = {"library": _discovery_library}
     if filters.genres and svc.deezer is not None:
         if filters.lang == "ru":
+            if wf.russian_classical(filters):
+                loaders["ru_composers"] = _discovery_ru_composers
             loaders.update(lastfm=_discovery_lastfm, deezer=_discovery_deezer, chart=_discovery_chart)
         else:
             loaders.update(chart=_discovery_chart, lastfm=_discovery_lastfm, deezer=_discovery_deezer)

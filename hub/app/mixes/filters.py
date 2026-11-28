@@ -25,6 +25,7 @@ from app.services import svc
 
 if TYPE_CHECKING:
     from app.catalog.deezer import DeezerClient
+    from app.catalog.models import CatalogTrack
     from app.mixes import build
 
 log = logging.getLogger(__name__)
@@ -90,6 +91,47 @@ def _direct_ru(c: build.Cand) -> bool:
     t = c.track
     return (t.source == "hm" or any(map(has_cyrillic, (t.title, t.artist, t.album_title, *t.artists)))
             or cis_release(None, t.isrc))
+
+
+# First name in each row is the Deezer query; aliases are matched only against returned metadata.
+_RU_COMPOSERS = (
+    ("Tchaikovsky", "Chaikovsky", "Tschaikowsky", "Чайковский"),
+    ("Rachmaninoff", "Rachmaninov", "Рахманинов"),
+    ("Prokofiev", "Prokofyev", "Прокофьев"),
+    ("Shostakovich", "Schostakowitsch", "Шостакович"),
+    ("Rimsky-Korsakov", "Rimski-Korsakov", "Римский-Корсаков"),
+    ("Mussorgsky", "Musorgsky", "Мусоргский"),
+    ("Scriabin", "Skryabin", "Скрябин"),
+    ("Glinka", "Глинка"),
+    ("Sviridov", "Свиридов"),
+)
+RU_COMPOSER_QUERIES = tuple(names[0] for names in _RU_COMPOSERS)
+# Allow given names/initials before the exact surname, not arbitrary words such as "Tribute to".
+_COMPOSER_NAME = re.compile(
+    r"(?:(?:pyotr|peter|petr|ilyich|sergei|sergey|serge|vasilievich|dmitri|dmitry|nikolai|"
+    r"nikolay|modest|alexander|aleksandr|mikhail|michail|georgy|georgi|п[её]тр|ильич|сергей|"
+    r"васильевич|дмитрий|николай|модест|александр|михаил|георгий)\s+|[a-zа-яё]\.\s*){0,2}"
+    + r"(?:" + "|".join(re.escape(name.casefold()) for names in _RU_COMPOSERS for name in names) + r")"
+)
+
+
+def russian_classical(f: WaveFilters) -> bool:
+    return f.lang == "ru" and "classical" in f.genres
+
+
+def has_ru_composer(track: CatalogTrack) -> bool:
+    """Recognize an exact credit or `Composer: Work`, not a mention anywhere in the title."""
+    def credit(text: str) -> bool:
+        normalized = unicodedata.normalize("NFKC", text).casefold().strip()
+        return bool(_COMPOSER_NAME.fullmatch(re.sub(r"[‐‑–—]", "-", normalized)))
+
+    if any(map(credit, (track.artist, *track.artists))):
+        return True
+    for title in (track.title, track.album_title or ""):
+        prefix, separator, work = title.partition(":")
+        if separator and work.strip() and credit(prefix):
+            return True
+    return False
 
 
 def detect_lang(c: build.Cand) -> Literal["ru", "foreign"]:
@@ -194,6 +236,7 @@ def _album_id(c: build.Cand) -> str | None:
 
 
 async def _prepare_metadata(cands: list[build.Cand], f: WaveFilters) -> None:
+    repertoire = {c.track.ref: c for c in cands if russian_classical(f) and has_ru_composer(c.track)}
     album_ids = {aid for c in cands if f.genres and (aid := _album_id(c))}
     library_ids = {c.library_track_id for c in cands if f.genres and c.library_track_id is not None}
     genre_groups: dict[str, list[build.Cand]] = defaultdict(list)
@@ -213,7 +256,7 @@ async def _prepare_metadata(cands: list[build.Cand], f: WaveFilters) -> None:
             if f.lang and detect_lang(c) != "ru" and key and use_lastfm:
                 lang_groups[key].append(c)
                 names.setdefault(key, c.track.artist)
-            elif f.lang and detect_lang(c) != f.lang:
+            elif f.lang and detect_lang(c) != f.lang and c.track.ref not in repertoire:
                 continue  # Direct/local Russian evidence cannot be undone by artist tags.
             if f.genres:
                 album = cached_albums.get(f"dz:album:{_album_id(c)}") or {}
@@ -231,11 +274,26 @@ async def _prepare_metadata(cands: list[build.Cand], f: WaveFilters) -> None:
     semaphore = asyncio.Semaphore(8)
     found: dict[str, list[str]] = {}
     fetched_albums: dict[str, asyncio.Task] = {}
+    repertoire_genres: dict[str, set[GenreId]] = {}
 
     async def album_genre(aid: str) -> str | None:
         if (entry := cached_albums.get(f"dz:album:{aid}")) is not None:
             return entry.get("genre")
         return (await svc.deezer.get_album(aid)).genre
+
+    async def fetch_album(aid: str) -> str | None:
+        async with semaphore:
+            if aid not in fetched_albums:
+                fetched_albums[aid] = asyncio.create_task(album_genre(aid))
+            try:
+                return await fetched_albums[aid]
+            except Exception as e:
+                log.debug("wave: Deezer album %s: %r", aid, e)
+                return None
+
+    async def enrich_repertoire(c: build.Cand, aid: str) -> None:
+        # This album describes the work, not the performer. Never cache it as an artist genre.
+        repertoire_genres[c.track.ref] = normalize_genres(await fetch_album(aid))
 
     def apply_tags(key: str, tags: list[str]) -> None:
         if key in lang_groups and _artist_ru(tags):
@@ -259,30 +317,23 @@ async def _prepare_metadata(cands: list[build.Cand], f: WaveFilters) -> None:
             await fetch_tags(key)
         if key not in genre_groups or prefix + key in cached or svc.deezer is None:
             return
-        aid = next((aid for c in genre_groups[key]
-                    if (not f.lang or detect_lang(c) == f.lang) and (aid := _album_id(c))), None)
-        if aid is None:
-            return
-        async with semaphore:
-            if aid not in fetched_albums:
-                fetched_albums[aid] = asyncio.create_task(album_genre(aid))
-            try:
-                genre = await fetched_albums[aid]
-            except Exception as e:
-                log.debug("wave: Deezer album %s: %r", aid, e)
-            else:
-                if normalize_genres(genre):
-                    cached[prefix + key] = found[prefix + key] = [genre]
+        aid = next((aid for c in genre_groups[key] if c.track.ref not in repertoire
+                    and (not f.lang or detect_lang(c) == f.lang) and (aid := _album_id(c))), None)
+        if aid is not None and normalize_genres(genre := await fetch_album(aid)):
+            cached[prefix + key] = found[prefix + key] = [genre]
 
     for key, tag_key in tag_keys.items():
         if tag_key in raw_tags:
             apply_tags(key, raw_tags[tag_key] or [])
-    if names:
+    album_checks = [enrich_repertoire(c, aid) for c in repertoire.values()
+                    if not (track_genres(c) - {"classical"}) and (aid := _album_id(c))
+                    and f"dz:album:{aid}" not in cached_albums and svc.deezer is not None]
+    if names or album_checks:
         # Artists with a known requested genre are the best use of the language lookup budget.
         ordered = sorted(names, key=lambda key: not any(
             track_genres(c).intersection(f.genres) for c in lang_groups.get(key, ())))
         try:
-            await asyncio.wait_for(asyncio.gather(*(enrich(key) for key in ordered)), ENRICH_TIMEOUT)
+            await asyncio.wait_for(asyncio.gather(*album_checks, *(enrich(key) for key in ordered)), ENRICH_TIMEOUT)
         except TimeoutError:
             log.debug("wave: artist enrichment reached its time budget")
         await cache_set_many(found, GENRE_TTL)
@@ -290,6 +341,13 @@ async def _prepare_metadata(cands: list[build.Cand], f: WaveFilters) -> None:
         genres = normalize_genres(*(cached.get(prefix + key) or []))
         for c in group:
             c.wave_genres = genres
+    for ref, c in repertoire.items():
+        genres = track_genres(c) | repertoire_genres.get(ref, set())
+        if conflict := genres - {"classical"}:
+            c.wave_genres = conflict
+        else:
+            c.wave_genres = {"classical"}
+            c.wave_lang = "ru"
 
 
 async def prepare(cands: list[build.Cand], f: WaveFilters) -> None:
