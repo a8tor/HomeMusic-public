@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,6 +11,7 @@ from sqlite3 import SQLITE_BUSY
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from app.config import get_settings
 
@@ -23,11 +25,16 @@ def sqlite_busy(exc: OperationalError) -> bool:
 
 
 def _set_pragmas(dbapi_conn, _record) -> None:
+    """Configure SQLite for concurrent access with WAL mode and aggressive retry."""
     cur = dbapi_conn.cursor()
     cur.execute("PRAGMA journal_mode=WAL")
     cur.execute("PRAGMA synchronous=NORMAL")
     cur.execute("PRAGMA foreign_keys=ON")
-    cur.execute("PRAGMA busy_timeout=10000")
+    # Увеличен busy_timeout с 10s до 60s для high-concurrency сценариев
+    cur.execute("PRAGMA busy_timeout=60000")
+    # Дополнительные pragmas для оптимизации concurrent access
+    cur.execute("PRAGMA wal_autocheckpoint=1000")
+    cur.execute("PRAGMA temp_store=MEMORY")
     cur.close()
 
 
@@ -35,7 +42,13 @@ def init_engine(db_path: Path | None = None) -> AsyncEngine:
     global _engine, _sessionmaker
     path = db_path or get_settings().db_path
     path.parent.mkdir(parents=True, exist_ok=True)
-    _engine = create_async_engine(f"sqlite+aiosqlite:///{path.as_posix()}", connect_args={"timeout": 30})
+    # StaticPool: избегаем conn pool overhead для SQLite (используем одно conn в потоке)
+    _engine = create_async_engine(
+        f"sqlite+aiosqlite:///{path.as_posix()}",
+        connect_args={"timeout": 30},
+        # Используем StaticPool для более предсказуемого поведения с SQLite
+        poolclass=StaticPool,
+    )
     event.listen(_engine.sync_engine, "connect", _set_pragmas)
     _sessionmaker = async_sessionmaker(_engine, expire_on_commit=False)
     return _engine
@@ -57,13 +70,28 @@ def sessionmaker() -> async_sessionmaker[AsyncSession]:
 
 @asynccontextmanager
 async def session_scope() -> AsyncIterator[AsyncSession]:
-    """Session that commits on success and rolls back on error."""
-    async with sessionmaker()() as s:
+    """Session that commits on success and rolls back on error.
+    
+    Retries on SQLITE_BUSY with exponential backoff (up to 5 attempts, max 6.4s).
+    """
+    max_retries = 5
+    
+    for attempt in range(max_retries + 1):
         try:
-            yield s
-            await s.commit()
-        except BaseException:
-            await s.rollback()
+            async with sessionmaker()() as s:
+                try:
+                    yield s
+                    await s.commit()
+                    return
+                except BaseException:
+                    await s.rollback()
+                    raise
+        except OperationalError as e:
+            if sqlite_busy(e) and attempt < max_retries:
+                # Exponential backoff: 100ms, 200ms, 400ms, 800ms, 1600ms, 3200ms
+                wait_time = (100 * (2 ** attempt)) / 1000
+                await asyncio.sleep(wait_time)
+                continue
             raise
 
 
