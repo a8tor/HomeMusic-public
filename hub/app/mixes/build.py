@@ -77,6 +77,7 @@ class Cand:
     # Precomputed only for waves with active filters; never shared through the catalog track cache.
     wave_lang: Literal["ru", "foreign"] | None = None
     wave_genres: set[str] | None = None
+    wave_pcm_energy: float | None = None  # pcm-v1, never written into the vector projection cache
 
     @property
     def key(self) -> str:

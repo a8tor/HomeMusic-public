@@ -15,6 +15,7 @@ import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
+from . import deezer_preview
 from .audio import AudioError, library_path
 from .config import Settings
 from .db import Store
@@ -132,6 +133,16 @@ Coordinate = Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False)]
 
 class EnergyIn(BaseModel):
     keys: list[KeyV2] = Field(max_length=200)
+
+
+class PreviewItem(BaseModel):
+    key: str = Field(pattern=r"^dz:[0-9]{1,20}$")
+    url: str = Field(max_length=2048)
+
+
+class PreviewEnergyIn(BaseModel):
+    items: list[PreviewItem] = Field(max_length=deezer_preview.MAX_ITEMS)
+    index: bool = False
 
 
 class PositiveV2(BaseModel):
@@ -274,9 +285,13 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
             logging.getLogger("embedder").info("%d items back in the queue after a restart", n)
         engine = Engine(settings, factory, name=model_name(settings))
         client = httpx.AsyncClient(timeout=settings.download_timeout_s, follow_redirects=True)
+        preview_client = httpx.AsyncClient(timeout=deezer_preview.TIMEOUT, trust_env=False)
+        app.state.preview_client = preview_client
+        app.state.preview_slots = asyncio.Semaphore(deezer_preview.MAX_ITEMS)
         # the sample rate is the model's; known without loading it
         sr = 8000 if settings.model == "fake" else 24000
         worker = Worker(settings, store, engine, client, sr)
+        worker.preview_client = preview_client
         app.state.store, app.state.engine, app.state.worker, app.state.index = store, engine, worker, Index()
         app.state.geometry = Geometry()
         task = None if settings.disable_worker else asyncio.create_task(worker.run())
@@ -288,6 +303,7 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             await client.aclose()
+            await preview_client.aclose()
             if engine.model:
                 engine.model.close()
             app.state.geometry.clear()
@@ -354,6 +370,26 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
     @app.post("/energy", response_model=dict[str, float | None], dependencies=[Depends(auth)])
     async def energy(body: EnergyIn, st=Depends(state)):
         return st.store.energies(body.keys, st.engine.name)
+
+    @app.post("/energy/deezer-preview", dependencies=[Depends(auth)])
+    async def preview_energy(body: PreviewEnergyIn, st=Depends(state)):
+        if not all(deezer_preview.valid_url(it.url) for it in body.items):
+            raise HTTPException(422, "invalid Deezer preview")
+        urls = {it.key: it.url for it in body.items}
+        if body.index:
+            queued, _ = st.store.enqueue([(key, "deezer_preview", url) for key, url in urls.items()],
+                                         force=False, model=st.engine.name)
+            if queued:
+                st.worker.wake.set()
+
+        async def estimate(url: str) -> float | None:
+            if st.preview_slots.locked():
+                return None
+            async with st.preview_slots:
+                return await deezer_preview.estimate(url, st.preview_client)
+
+        values = await asyncio.gather(*(estimate(url) for url in urls.values()))
+        return {"scale": deezer_preview.PCM_SCALE, "scores": dict(zip(urls, values, strict=True))}
 
     @app.post("/similarity", response_model=SimilarityOut, dependencies=[Depends(auth)])
     async def similarity(body: SimilarityIn, st=Depends(state)):

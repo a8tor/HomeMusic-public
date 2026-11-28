@@ -89,6 +89,10 @@ def test_the_mode_keeps_the_familiar_share(mode: str, familiar: int) -> None:
 def test_a_lang_filter_drops_the_other_language(lang, ref):
     st = state(cand(1), cand(2, "Foreign", score=99))
     st.pool["dz:2"].track.title = "Song"
+    st.pool["dz:2"].wave_lang = "foreign"
+    unknown = cand(3, "Unknown", score=100)
+    unknown.track.title = "Song"
+    st.pool[unknown.track.ref] = unknown
     st.filters = WaveFilters(lang=lang)
     assert [c.track.ref for c in wave.pick(st, profile(), "normal", {})] == [ref]
 

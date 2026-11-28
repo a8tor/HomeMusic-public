@@ -213,13 +213,27 @@ async def lastfm_artist_tags(artist: str, limit: int = 5) -> list[str]:
     return (await cached(lastfm_artist_tags_cache_key(artist), TTL_S, produce) or [])[:limit]
 
 
-async def lastfm_tag_top_artists(tag: str, limit: int = 30) -> list[str]:
-    """Names in a Last.fm tag's top-artist list (one cached page per tag)."""
-    async def produce() -> list[str]:
-        body = await _lastfm("tag.gettopartists", tag=" ".join(tag.split()), limit=limit)
-        return [a["name"] for a in _as_list((body.get("topartists") or {}).get("artist")) if a.get("name")]
+async def lastfm_tag_top_artists_page(tag: str, page: int = 1, limit: int = 30) -> tuple[list[str], int | None]:
+    """Names and the next page number, with pagination metadata cached alongside the names."""
+    async def produce() -> dict:
+        body = await _lastfm("tag.gettopartists", tag=" ".join(tag.split()), page=page, limit=limit)
+        top = body.get("topartists") or {}
+        rows = _as_list(top.get("artist"))
+        names = [a["name"] for a in rows[:limit] if a.get("name")]
+        attrs = top.get("@attr") or {}
+        try:
+            more = int(attrs.get("page", page)) == page < int(attrs["totalPages"])
+        except (KeyError, TypeError, ValueError):
+            more = len(rows) >= limit
+        return {"names": names, "next": page + 1 if names and more else None}
 
-    return (await cached(f"mix:lfm_tag_artists:{_key(tag)}", TTL_S, produce) or [])[:limit]
+    result = await cached(f"mix:lfm_tag_artists_page:{_key(page, limit, tag)}", TTL_S, produce)
+    return result["names"], result["next"]
+
+
+async def lastfm_tag_top_artists(tag: str, limit: int = 30) -> list[str]:
+    names, _ = await lastfm_tag_top_artists_page(tag, limit=limit)
+    return names
 
 
 # --- Yandex Music ------------------------------------------------------------------------------------------------

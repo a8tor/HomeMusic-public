@@ -208,6 +208,15 @@ class EmbedderClient:
             return {}
         return scores
 
+    async def preview_energies(self, items: list[dict[str, str]], *, index: bool) -> dict[str, float | None]:
+        body = await self._post("/energy/deezer-preview", {"items": items, "index": index})
+        scores = body.get("scores") if isinstance(body, dict) and body.get("scale") == "pcm-v1" else None
+        if not isinstance(scores, dict) or set(scores) != {item["key"] for item in items} or any(
+            v is not None and (type(v) not in (int, float) or not 0 <= v <= 1) for v in scores.values()
+        ):
+            raise EmbedderDown("invalid Deezer preview energy response")
+        return scores
+
     async def _geometry(self, path: str, body: dict[str, Any], schema, *, space: GeometrySpace | None = None):
         try:
             response = await self._client.post(f"{self.base_url}{path}", json=body)

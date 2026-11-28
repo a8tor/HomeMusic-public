@@ -43,6 +43,9 @@ ENRICH_TIMEOUT = 2.0
 # Revisit these cutoffs after backfilling and inspecting a real library.
 ENERGY_HIGH_MIN = 0.55
 ENERGY_LOW_MAX = 0.45
+# PCM density/onsets/tempo are not cosine projections. Use conservative, independent bands.
+PCM_HIGH_MIN = 0.50
+PCM_LOW_MAX = 0.15
 
 # Match English words (rap != trap's substring, ost != post-punk) and Russian stems.
 GENRES: dict[GenreId, str] = {
@@ -134,8 +137,8 @@ def has_ru_composer(track: CatalogTrack) -> bool:
     return False
 
 
-def detect_lang(c: build.Cand) -> Literal["ru", "foreign"]:
-    return c.wave_lang or ("ru" if _direct_ru(c) else "foreign")
+def detect_lang(c: build.Cand) -> Literal["ru", "foreign"] | None:
+    return "ru" if _direct_ru(c) else c.wave_lang
 
 
 def track_genres(c: build.Cand) -> set[GenreId]:
@@ -150,7 +153,10 @@ def active(f: WaveFilters) -> bool:
 
 def _matches_energy(c: build.Cand, mode: Literal["high", "low"], energy: Mapping[str, float | None] | None) -> bool:
     value = energy.get(c.key) if energy is not None else None
-    return value is not None and (value >= ENERGY_HIGH_MIN if mode == "high" else value <= ENERGY_LOW_MAX)
+    if value is not None:
+        return value >= ENERGY_HIGH_MIN if mode == "high" else value <= ENERGY_LOW_MAX
+    pcm = c.wave_pcm_energy
+    return pcm is not None and (pcm >= PCM_HIGH_MIN if mode == "high" else pcm <= PCM_LOW_MAX)
 
 
 def fit(c: build.Cand, f: WaveFilters, level: int, *, energy: Mapping[str, float | None] | None = None) -> bool:
@@ -204,11 +210,24 @@ def _artist_ru(tags: list[str]) -> bool:
         r"[^\W_]+", unicodedata.normalize("NFKC", tag).casefold()))) for tag in tags)
 
 
+# Explicit language tags only: a genre, a country of ISRC registration, or Latin letters aren't proof.
+FOREIGN_LANGUAGE_TAGS = ("english", "spanish", "french", "german", "italian", "portuguese", "japanese", "korean")
+_FOREIGN_LANGUAGE = re.compile(
+    r"(?:" + "|".join((*FOREIGN_LANGUAGE_TAGS, "arabic", "polish", "swedish", "chinese", "turkish", "finnish"))
+    + r")(?: speaking| language)?"
+)
+
+
+def _artist_foreign(tags: list[str]) -> bool:
+    return any(_FOREIGN_LANGUAGE.fullmatch(" ".join(re.findall(
+        r"[^\W_]+", unicodedata.normalize("NFKC", tag).casefold()))) for tag in tags)
+
+
 async def _prepare_lang(cands: list[build.Cand]) -> None:
     keys = {c.artist for c in cands if c.artist and not _direct_ru(c)}
     if not keys:
         for c in cands:
-            c.wave_lang = "ru" if _direct_ru(c) else "foreign"
+            c.wave_lang = "ru" if _direct_ru(c) else None
         return
     prefix = "mix:lang:"
     async with session_scope() as s:
@@ -223,11 +242,11 @@ async def _prepare_lang(cands: list[build.Cand]) -> None:
             ru = {artist_key(artist) for artist, title, album, isrc in rows
                   if any(map(has_cyrillic, (artist, title, album))) or cis_release(None, isrc)}
     if missing:
-        values = {prefix + key: "ru" if key in ru else "foreign" for key in missing}
+        values = {prefix + key: "ru" if key in ru else None for key in missing}
         await cache_set_many(values, LANG_TTL)
         cached.update(values)
     for c in cands:
-        c.wave_lang = "ru" if _direct_ru(c) or cached.get(prefix + c.artist) == "ru" else "foreign"
+        c.wave_lang = "ru" if _direct_ru(c) or cached.get(prefix + c.artist) == "ru" else None
 
 
 def _album_id(c: build.Cand) -> str | None:
@@ -296,9 +315,10 @@ async def _prepare_metadata(cands: list[build.Cand], f: WaveFilters) -> None:
         repertoire_genres[c.track.ref] = normalize_genres(await fetch_album(aid))
 
     def apply_tags(key: str, tags: list[str]) -> None:
-        if key in lang_groups and _artist_ru(tags):
+        if key in lang_groups:
+            lang = "ru" if _artist_ru(tags) else "foreign" if _artist_foreign(tags) else None
             for c in lang_groups[key]:
-                c.wave_lang = "ru"
+                c.wave_lang = lang
         genre_key = prefix + key
         if key in genre_groups and genre_key not in cached and normalize_genres(*tags[:5]):
             cached[genre_key] = found[genre_key] = tags[:5]

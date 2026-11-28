@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import httpx
 import numpy as np
 
-from . import audio
+from . import audio, deezer_preview
 from .config import Settings
 from .db import Item, Store
 from .energy import build_energy_anchor, project_energy
@@ -105,6 +105,7 @@ class Worker:
         self.store = store
         self.engine = engine
         self.client = client
+        self.preview_client = client  # overridden in the app with a dedicated no-proxy client
         self.sr = sr
         self.wake = asyncio.Event()
         self.stats = Stats()
@@ -113,6 +114,9 @@ class Worker:
     async def _prepare_one(self, it: Item) -> np.ndarray | None:
         async with self._sem:
             try:
+                if it.kind == "deezer_preview":
+                    return await deezer_preview.pcm(it.source, sr=self.sr, seconds=self.s.clip_s,
+                                                    client=self.preview_client)
                 return await audio.load(
                     self.client, it.kind, it.source, music_root=self.s.music_root, sr=self.sr,
                     clip_s=self.s.clip_s, max_bytes=self.s.max_download_mb * 2**20,

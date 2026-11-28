@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any, TypeVar
@@ -45,6 +46,14 @@ NOT_FOUND_CODE = 800
 USER_AGENT = "HomeMusic/0.1"
 
 M = TypeVar("M", bound=BaseModel)
+
+# Keep in sync with the embedder's independent validation, not a generic CDN allowlist.
+_PREVIEW_URL = re.compile(r"https://(?:cdnt-preview|cdn-preview)\.dzcdn\.net/"
+                          r"api/[0-9]+/[0-9]+/(?:[0-9a-f]/){4}[0-9a-f]{32}\.mp3(?:\?[!-~]+)?")
+
+
+def trusted_preview_url(url: str) -> bool:
+    return len(url) <= 2048 and bool(_PREVIEW_URL.fullmatch(url))
 
 
 class CatalogNotFound(Exception):
@@ -293,13 +302,15 @@ class DeezerClient:
         async def produce() -> dict[str, Any]:
             data = await self._get("search/track", {"q": q, "index": offset, "limit": limit})
             items = list(data.get("data") or [])
-            more = bool(items) and (bool(data.get("next")) or len(items) >= limit)
+            total = data.get("total")
+            more = bool(items) and (offset + len(items) < total if isinstance(total, int)
+                                    else bool(data.get("next")))
             return {
                 "tracks": [map_track(x).model_dump(mode="json") for x in items],
                 "next": offset + len(items) if more else None,
             }
 
-        page = await cached(_key("dz:search_page:track", offset, limit, q), self.cfg.ttl_search_s, produce)
+        page = await cached(_key("dz:search_page:track:v2", offset, limit, q), self.cfg.ttl_search_s, produce)
         return [CatalogTrack.model_validate(x) for x in page["tracks"]], page["next"]
 
     async def search_tracks(self, artist: str, title: str, limit: int = 10) -> list[CatalogTrack]:

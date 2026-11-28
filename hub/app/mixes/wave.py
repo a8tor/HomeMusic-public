@@ -93,6 +93,9 @@ DISCOVERY_ARTIST_MAX = 2
 DISCOVERY_LASTFM_ARTISTS = 8  # total per discovery pass, across all requested tags
 DISCOVERY_ARTIST_TOP = 5
 DISCOVERY_RETRY_S = 30.0  # don't keep the wave pending when sources have nothing new
+DISCOVERY_MAX_PAGES = 4  # per search query / tag / profile, for the lifetime of the wave
+DISCOVERY_PAGE_RETRY_S = 2.0
+PAGED_DISCOVERY = {"deezer", "lastfm", "ru_composers", "profile"}
 ARTIST_SONGS = "artist_songs"
 ARTIST_SONGS_MAX = 60  # the seed artist's library songs put in the pool
 ARTIST_ALBUMS_MAX = 30  # ... read from this many of their albums
@@ -103,6 +106,12 @@ IDLE = timedelta(hours=24)  # a session not asked for this long is over
 KEEP = timedelta(days=7)  # ... and this long: its state is cleared to a summary (`CLEARED_KEYS`), the row stays
 CLEARED_KEYS = ("version", "taste_model", "gens", "started", "started_familiar", "skips", "seeds_used", "downloads")
 EMBED_NEW = 60  # new candidates without a vector whose previews go to the embedder per refill
+PCM_BATCH = 4
+PCM_WAVE_BUDGET = 24
+PCM_META_TIMEOUT = 0.8
+PCM_REQUEST_TIMEOUT = 3.0
+ENERGY_RECHECK_S = 15.0
+ENERGY_MAX_LOOKUPS = 3
 VECTORS_TOP = 80  # best candidates whose vectors are asked for the session's sound centers
 ASK_AGAIN_S = 60  # a vector the embedder did not have is asked again after this
 REFILL_SEEDS = 3
@@ -120,14 +129,15 @@ class WaveError(Exception):
 def cand_json(c: build.Cand) -> dict[str, Any]:
     return {"track": c.track.model_dump(mode="json"), "gens": c.gens, "familiar": c.familiar,
             "nd_song_id": c.nd_song_id, "library_track_id": c.library_track_id, "sim": c.sim,
-            "wave_lang": c.wave_lang, "wave_genres": sorted(c.wave_genres) if c.wave_genres is not None else None}
+            "wave_lang": c.wave_lang, "wave_pcm_energy": c.wave_pcm_energy,
+            "wave_genres": sorted(c.wave_genres) if c.wave_genres is not None else None}
 
 
 def cand_of(d: dict[str, Any]) -> build.Cand:
     return build.Cand(track=CatalogTrack.model_validate(d["track"]), gens=dict(d.get("gens") or {}),
                       familiar=d.get("familiar", False), nd_song_id=d.get("nd_song_id"),
                       library_track_id=d.get("library_track_id"), sim=d.get("sim"),
-                      wave_lang=d.get("wave_lang"),
+                      wave_lang=d.get("wave_lang"), wave_pcm_energy=d.get("wave_pcm_energy"),
                       wave_genres=set(d["wave_genres"]) if d.get("wave_genres") is not None else None)
 
 
@@ -181,6 +191,9 @@ class State:
     seed_artist: str | None = None  # artist key of a wave by an artist: it plays more often (`SEED_ARTIST_GAP`)
     filters: WaveFilters = field(default_factory=WaveFilters)
     pool_relaxed: dict[str, build.Cand] = field(default_factory=dict)  # in memory, like the strict pool
+    discovery_cursors: dict[str, DiscoveryCursor] = field(default_factory=dict)
+    pcm_tried: set[str] = field(default_factory=set)
+    energy_checks: dict[str, tuple[int, float]] = field(default_factory=dict)  # attempts, retry at (wall clock)
 
     def dump(self) -> dict[str, Any]:
         vectors: dict[str, list[float]] = {}
@@ -204,7 +217,10 @@ class State:
                 "radios": self.radios[-STATE_HISTORY_MAX:], "seeds_used": self.seeds_used[-STATE_HISTORY_MAX:],
                 "started": self.started, "started_familiar": self.started_familiar,
                 "downloads": self.downloads[-STATE_HISTORY_MAX:], "gens": self.gens, "seed_artist": self.seed_artist,
-                "energy": self.energy, "filters": self.filters.model_dump(mode="json")}
+                "energy": self.energy, "filters": self.filters.model_dump(mode="json"),
+                "language_evidence": 1, "pcm_tried": sorted(self.pcm_tried),
+                "energy_checks": dict(list(self.energy_checks.items())[-STATE_HISTORY_MAX:]),
+                "discovery_cursors": {key: vars(cursor) for key, cursor in self.discovery_cursors.items()}}
 
     @classmethod
     def load(cls, d: dict[str, Any]) -> State:
@@ -241,8 +257,15 @@ class State:
                  skipped_refs=set(d.get("skipped_refs") or []), skipped_fps=set(d.get("skipped_fps") or []),
                  no_file_fps=set(d.get("no_file_fps") or []),
                  handed={k: float(v) for k, v in (d.get("handed") or {}).items()})
+        st.discovery_cursors = {key: DiscoveryCursor(**v) for key, v in (d.get("discovery_cursors") or {}).items()}
         st.pool = {c.track.ref: c for c in map(cand_of, d.get("pool") or [])}
         st.out = {c.track.ref: c for c in map(cand_of, d.get("out") or [])}
+        st.pcm_tried = set(d.get("pcm_tried") or [])
+        st.energy_checks = {k: tuple(v) for k, v in (d.get("energy_checks") or {}).items()}
+        if not d.get("language_evidence"):
+            for c in (*st.pool.values(), *st.out.values()):
+                if c.wave_lang == "foreign":
+                    c.wave_lang = None  # Old sessions treated lack of Russian evidence as foreign.
         st.played = [Played(**p) for p in d.get("played") or []]
         if "handed" not in d:
             # Older persisted sessions have no handout ledger; protect their current queue.
@@ -566,53 +589,85 @@ _RU_DEEZER_GENRES = {
 }
 
 
-async def _discovery_deezer(filters: WaveFilters) -> list[CatalogTrack]:
-    client = svc.deezer
-    if client is None:
-        return []
-    # Plain search is only a hint, not a language or genre assertion. absorb() verifies the metadata.
-    async def search(query: str, limit: int) -> list[CatalogTrack]:
-        try:
-            return (await client.search(query, kinds=("track",), limit=limit)).tracks[:limit]
-        except Exception as e:
-            log.warning("wave: filter discovery (Deezer, %s) failed: %s", query, e)
-            return []
+@dataclass
+class DiscoveryCursor:
+    offset: int
+    attempts: int = 0
+    done: bool = False
+    seen: list[str] = field(default_factory=list)
 
+    def advance(self, ids: list[str], nxt: int | None) -> set[str]:
+        fresh = set(ids).difference(self.seen)
+        self.seen.extend(sorted(fresh))
+        self.done = not fresh or nxt is None or nxt <= self.offset or self.attempts >= DISCOVERY_MAX_PAGES
+        if not self.done:
+            self.offset = nxt
+        return fresh
+
+
+async def _discovery_page(st: State, source: str, query: str, start: int, limit: int, fetch, key) -> list:
+    cursor = st.discovery_cursors.setdefault(f"{source}:{query}", DiscoveryCursor(start))
+    if cursor.done or cursor.attempts >= DISCOVERY_MAX_PAGES:
+        cursor.done = True
+        return []
+    cursor.attempts += 1
+    try:
+        async with asyncio.timeout(3.0):
+            items, nxt = await fetch(query, cursor.offset, limit)
+    except Exception as e:
+        cursor.done = cursor.attempts >= DISCOVERY_MAX_PAGES
+        log.warning("wave: filter discovery (%s page for %s) failed: %r", source, query, e)
+        return []
+    items = items[:limit]
+    fresh = cursor.advance([key(item) for item in items], nxt)
+    out = []
+    for item in items:
+        if key(item) in fresh:
+            fresh.remove(key(item))
+            out.append(item)
+    return out
+
+
+def _deezer_queries(filters: WaveFilters) -> list[str]:
     queries = []
     for genre in dict.fromkeys(filters.genres):
         tag = wf.LASTFM_GENRE_TAGS[genre]
         if filters.lang == "ru":
-            queries.extend(((f"russian {tag}", POOL_LOW // 2), (_RU_DEEZER_GENRES[genre], POOL_LOW - POOL_LOW // 2)))
+            queries.extend((f"russian {tag}", _RU_DEEZER_GENRES[genre]))
+        elif filters.lang == "foreign":
+            queries.extend((f"english {tag}", f"spanish {tag}", tag))
         else:
-            queries.append((tag, POOL_LOW))
-    batches = await asyncio.gather(*(search(query, limit) for query, limit in queries))
-    return [t for batch in batches for t in batch]
+            queries.append(tag)
+    if not filters.genres and filters.lang:
+        queries.extend(("русская музыка", "russian music") if filters.lang == "ru"
+                       else ("english music", "spanish music", "french music"))
+    return list(dict.fromkeys(queries))
 
 
-async def _discovery_ru_composers(filters: WaveFilters) -> list[CatalogTrack]:
+async def _deezer_pages(st: State, source: str, queries, limit: int) -> list[CatalogTrack]:
     client = svc.deezer
-    if client is None or not wf.russian_classical(filters):
+    if client is None:
         return []
-    semaphore = asyncio.Semaphore(3)
-    tracks: dict[str, CatalogTrack] = {}
+    slots = asyncio.Semaphore(3 if source == "ru_composers" else 6)
 
-    async def search(name: str) -> None:
-        async with semaphore:
-            try:
-                hits = (await client.search(name, kinds=("track",), limit=4)).tracks
-            except Exception as e:
-                log.warning("wave: filter discovery (Deezer composer %s) failed: %r", name, e)
-                return
-            for track in hits[:4]:
-                if wf.has_ru_composer(track):
-                    tracks.setdefault(track.ref, track)
+    async def fetch(query: str) -> list[CatalogTrack]:
+        async with slots:
+            return await _discovery_page(st, source, query, 0, limit, client.search_track_page, lambda t: t.ref)
 
-    try:
-        async with asyncio.timeout(3.0):
-            await asyncio.gather(*(search(name) for name in wf.RU_COMPOSER_QUERIES))
-    except TimeoutError:
-        log.debug("wave: Deezer composer discovery reached its time budget")
-    return list(tracks.values())
+    batches = await asyncio.gather(*(fetch(q) for q in queries))
+    # Interleave queries so no one language or genre has first claim on the pass budget.
+    return [batch[i] for i in range(max(map(len, batches), default=0)) for batch in batches if i < len(batch)]
+
+
+async def _discovery_deezer(filters: WaveFilters, st: State | None = None) -> list[CatalogTrack]:
+    return await _deezer_pages(st or State(), "deezer", _deezer_queries(filters), 12)
+
+
+async def _discovery_ru_composers(filters: WaveFilters, st: State | None = None) -> list[CatalogTrack]:
+    if not wf.russian_classical(filters):
+        return []
+    hits = await _deezer_pages(st or State(), "ru_composers", wf.RU_COMPOSER_QUERIES, 4)
+    return [track for track in hits if wf.has_ru_composer(track)]
 
 
 async def _discovery_chart(filters: WaveFilters) -> list[CatalogTrack]:
@@ -632,17 +687,22 @@ async def _discovery_chart(filters: WaveFilters) -> list[CatalogTrack]:
     return [t for batch in await asyncio.gather(*(tracks(id_) for id_ in ids)) for t in batch]
 
 
-async def _discovery_lastfm(filters: WaveFilters) -> list[CatalogTrack]:
+def _lastfm_tags(filters: WaveFilters) -> list[str]:
+    genres = list(dict.fromkeys(wf.LASTFM_GENRE_TAGS[g] for g in filters.genres))
+    if filters.lang == "ru":
+        return [f"russian {tag}" for tag in genres] or ["russian", "русскоязычное"]
+    if filters.lang == "foreign":
+        return list(dict.fromkeys([*(f"english {tag}" for tag in genres),
+                                   *wf.FOREIGN_LANGUAGE_TAGS[:4], *genres]))
+    return genres
+
+
+async def _discovery_lastfm(filters: WaveFilters, st: State | None = None) -> list[CatalogTrack]:
     client = svc.deezer
     if client is None or not sources.lastfm_configured():
         return []
 
-    async def names(tag: str) -> list[str]:
-        try:
-            return await sources.lastfm_tag_top_artists(tag)
-        except Exception as e:
-            log.warning("wave: filter discovery (Last.fm tag %s) failed: %r", tag, e)
-            return []
+    st = st or State()
 
     async def tracks(name: str) -> list[CatalogTrack]:
         try:
@@ -656,12 +716,15 @@ async def _discovery_lastfm(filters: WaveFilters) -> list[CatalogTrack]:
             log.warning("wave: filter discovery (Last.fm artist %s via Deezer) failed: %r", name, e)
         return []
 
-    tags = list(dict.fromkeys(wf.LASTFM_GENRE_TAGS[g] for g in filters.genres))
-    # Use the intersection rather than spending artist lookups on a worldwide top list.
-    # The broad Deezer chart remains a separate fallback after both targeted sources.
-    if filters.lang == "ru":
-        tags = [f"russian {tag}" for tag in tags]
-    batches = await asyncio.gather(*(names(tag) for tag in tags))
+    # Rotate queries in bounded groups rather than consuming pages for tags whose artists cannot be processed.
+    all_tags = _lastfm_tags(filters)
+    tags = sorted((tag for tag in all_tags
+                   if not (c := st.discovery_cursors.get(f"lastfm:{tag}")) or not c.done),
+                  key=lambda tag: (c.attempts if (c := st.discovery_cursors.get(f"lastfm:{tag}")) else 0))[:4]
+    # Keep the page size constant per tag even when other tags become exhausted.
+    limit = DISCOVERY_LASTFM_ARTISTS // max(1, min(4, len(all_tags)))
+    batches = await asyncio.gather(*(_discovery_page(st, "lastfm", tag, 1, limit,
+                                   sources.lastfm_tag_top_artists_page, artist_key) for tag in tags))
     artists: dict[str, str] = {}
     # Walk the ranks across tags so the first tag cannot take the whole artist budget.
     for rank in range(max(map(len, batches), default=0)):
@@ -674,19 +737,56 @@ async def _discovery_lastfm(filters: WaveFilters) -> list[CatalogTrack]:
     return [t for batch in await asyncio.gather(*(tracks(name) for name in selected)) for t in batch]
 
 
-def _discovery_loaders(filters: WaveFilters) -> dict[str, Callable[[WaveFilters], Awaitable[list[CatalogTrack]]]]:
+async def _discovery_profile(rt: Runtime, filters: WaveFilters) -> list[CatalogTrack]:
+    p = rt.profile
+    if p is None:
+        return []
+    cursor = rt.state.discovery_cursors.setdefault("profile:known", DiscoveryCursor(0))
+    if cursor.done:
+        return []
+    cfg = get_settings().cfg.mixes
+    metadata = filters.model_copy(update={"energy": None})
+    seen = set(cursor.seen)
+    candidates = []
+    for t in p.tracks.values():
+        if (t.key in seen or (isinstance(p, V2Profile) and not t.familiar)
+                or (track := build.taste_track(t)) is None):
+            continue
+        c = build.Cand(track=track, nd_song_id=t.nd_song_id)
+        if build.keep(c, p, cfg) and c.familiar:
+            candidates.append((not wf.matches(c, metadata), -t.score, t.key, track))
+    candidates.sort(key=lambda row: row[:3])
+    batch = candidates[:POOL_LOW]
+    cursor.attempts += 1
+    cursor.advance([row[2] for row in batch], cursor.offset + len(batch) if len(candidates) > len(batch) else None)
+    return [row[3] for row in batch]
+
+
+def _discovery_loaders(filters: WaveFilters, rt: Runtime | None = None
+                       ) -> dict[str, Callable[[WaveFilters], Awaitable[list[CatalogTrack]]]]:
     if not wf.active(filters):
         return {}
-    loaders = {"library": _discovery_library}
-    if filters.genres and svc.deezer is not None:
-        if filters.lang == "ru":
-            if wf.russian_classical(filters):
-                loaders["ru_composers"] = _discovery_ru_composers
-            loaders.update(lastfm=_discovery_lastfm, deezer=_discovery_deezer, chart=_discovery_chart)
-        else:
-            loaders.update(chart=_discovery_chart, lastfm=_discovery_lastfm, deezer=_discovery_deezer)
-        if not sources.lastfm_configured():
-            del loaders["lastfm"]
+    loaders = {}
+    cursors = rt.state.discovery_cursors if rt else {}
+
+    def available(source: str, queries) -> bool:
+        return any((c := cursors.get(f"{source}:{q}")) is None or not c.done for q in queries)
+
+    if rt is not None and filters.familiarity == "known" and available("profile", ["known"]):
+        loaders["profile"] = lambda f: _discovery_profile(rt, f)
+    loaders["library"] = _discovery_library
+    if (filters.genres or filters.lang) and svc.deezer is not None:
+        st = rt.state if rt else None
+        if wf.russian_classical(filters) and available("ru_composers", wf.RU_COMPOSER_QUERIES):
+            loaders["ru_composers"] = lambda f: _discovery_ru_composers(f, st)
+        if filters.genres and not filters.lang:
+            loaders["chart"] = _discovery_chart
+        if sources.lastfm_configured() and available("lastfm", _lastfm_tags(filters)):
+            loaders["lastfm"] = lambda f: _discovery_lastfm(f, st)
+        if available("deezer", _deezer_queries(filters)):
+            loaders["deezer"] = lambda f: _discovery_deezer(f, st)
+        if filters.genres and filters.lang:
+            loaders["chart"] = _discovery_chart
     return loaders
 
 
@@ -697,9 +797,12 @@ def _discovery_gen(rt: Runtime, source: str, load: Callable[[WaveFilters], Await
     if (not wf.active(st.filters) or len(st.pool) >= target or source in rt.discovery_retried
             or now < rt.discovery_after.get(source, 0)):
         return None
-    if source in rt.discovery_after:
-        rt.discovery_retried.add(source)
-    rt.discovery_after[source] = now + DISCOVERY_RETRY_S
+    if source in PAGED_DISCOVERY:
+        rt.discovery_after[source] = now + DISCOVERY_PAGE_RETRY_S
+    else:
+        if source in rt.discovery_after:
+            rt.discovery_retried.add(source)
+        rt.discovery_after[source] = now + DISCOVERY_RETRY_S
     # Snapshot before awaiting the provider so a background fetch doesn't depend on mutable pool state.
     existing = {*st.out, *st.pool, *st.pool_relaxed, *st.nofile, *st.skipped_refs, *st.handed}
     heard = st.heard | st.no_file_fps | st.skipped_fps
@@ -711,7 +814,8 @@ def _discovery_gen(rt: Runtime, source: str, load: Callable[[WaveFilters], Await
     async def fetch() -> list[CatalogTrack]:
         try:
             tracks = list(await asyncio.wait_for(load(st.filters), SOURCE_WAIT_S))
-            random.shuffle(tracks)
+            if source not in PAGED_DISCOVERY:
+                random.shuffle(tracks)
             out: list[CatalogTrack] = []
             seen: set[str] = set()
             albums: set[tuple[str, str]] = set()
@@ -743,19 +847,68 @@ def weights() -> dict[str, float]:
     return {**get_settings().cfg.mixes.weights, **SESSION_WEIGHTS}
 
 
-async def _fetch_energy(st: State, candidates: list[build.Cand]) -> None:
+def _energy_candidates(st: State, candidates) -> list[build.Cand]:
+    return [c for c in candidates if wf.matches(c, _first_filters(c, st.filters).model_copy(update={"energy": None}))]
+
+
+def _energy_due(st: State, key: str) -> float | None:
+    count, due = st.energy_checks.get(key, (0, 0.0))
+    return due if count < ENERGY_MAX_LOOKUPS and st.energy.get(key) is None else None
+
+
+async def _fetch_energy(st: State, candidates: list[build.Cand], *, preview: bool = True) -> None:
     if not st.filters.energy or not embedder.configured():
         return
-    keys = list(dict.fromkeys(c.key for c in candidates if c.key not in st.energy))
-    if not keys:
-        return
+    candidates = _energy_candidates(st, candidates)
+    now = time.time()
+    keys = list(dict.fromkeys(c.key for c in candidates
+                             if (due := _energy_due(st, c.key)) is not None and due <= now))[:embedder.ENERGY_BATCH]
+    for key in keys:
+        count, _ = st.energy_checks.get(key, (0, 0.0))
+        st.energy_checks[key] = count + 1, now + ENERGY_RECHECK_S * (count + 1)
     try:
         async with embedder.EmbedderClient() as client:
-            scores = await client.energies(keys)
-    except Exception as e:
+            if keys:
+                st.energy.update(await client.energies(keys))
+            if not preview or svc.deezer is None:
+                return
+            from app.catalog.deezer import trusted_preview_url
+
+            todo = {c.key: c for c in reversed(candidates) if st.energy.get(c.key) is None
+                    and c.key not in st.pcm_tried and c.key == c.track.ref
+                    and c.track.source == "dz" and c.track.id.isascii() and c.track.id.isdecimal()
+                    and len(c.track.id) <= 20 and c.key == f"dz:{c.track.id}"}
+            batch = list(reversed(todo.values()))[:max(0, min(PCM_BATCH, PCM_WAVE_BUDGET - len(st.pcm_tried)))]
+            st.pcm_tried.update(c.key for c in batch)
+
+            async def item(c: build.Cand) -> dict[str, str] | None:
+                try:
+                    url = await asyncio.wait_for(build._preview(c.track), PCM_META_TIMEOUT)
+                except TimeoutError:
+                    return None
+                return {"key": c.key, "url": url} if url and trusted_preview_url(url) else None
+
+            items = [it for it in await asyncio.gather(*(item(c) for c in batch)) if it is not None]
+            if items:
+                pcm = await asyncio.wait_for(client.preview_energies(items, index=st.taste_model == "v2"),
+                                             PCM_REQUEST_TIMEOUT)
+                for c in candidates:
+                    if c.key in pcm:
+                        c.wave_pcm_energy = pcm[c.key]
+    except (embedder.EmbedderDown, TimeoutError) as e:
         log.warning("wave: energy lookup failed: %s", e)
+
+
+async def _refresh_energy(rt: Runtime) -> None:
+    st = rt.state
+    if not st.filters.energy or not embedder.configured():
         return
-    st.energy.update({key: scores[key] for key in keys if key in scores})
+    candidates = [c for pool in (st.pool, st.pool_relaxed, st.out) for c in pool.values()
+                  if c.key in st.energy_checks]
+    await _fetch_energy(st, candidates, preview=False)
+    for c in candidates:
+        if c.track.ref not in st.out and (c.track.ref in st.pool) != wf.matches(c, st.filters, energy=st.energy):
+            st.put(c)
 
 
 async def absorb(rt: Runtime, results: list[build.GenResult]) -> int:
@@ -787,14 +940,11 @@ async def absorb(rt: Runtime, results: list[build.GenResult]) -> int:
     await build.link_library(fresh)
     cfg = get_settings().cfg.mixes
     kept = [c for c in fresh.values() if not (rt.blocked and rt.blocked(c)) and build.keep(c, p, cfg)]
-    if st.filters.energy and (st.filters.genres or st.filters.lang):
-        await asyncio.gather(_fetch_energy(st, kept), wf.prepare(kept, st.filters))
-    else:
-        await _fetch_energy(st, kept)
-        await wf.prepare(kept, st.filters)
+    await wf.prepare(kept, st.filters)
+    await _fetch_energy(st, kept)
     if not isinstance(p, V2Profile):
         try:
-            await asyncio.wait_for(_sound(p, kept), TASTE_TIMEOUT_S)
+            await asyncio.wait_for(_sound(p, kept, queue_previews=not st.filters.energy), TASTE_TIMEOUT_S)
         except TimeoutError:
             log.warning("wave: candidate taste scoring timed out; continuing without sound weights")
     for c in kept:
@@ -804,7 +954,7 @@ async def absorb(rt: Runtime, results: list[build.GenResult]) -> int:
     return len(kept)
 
 
-async def _sound(p: Profile, cands: list[build.Cand]) -> None:
+async def _sound(p: Profile, cands: list[build.Cand], *, queue_previews: bool = True) -> None:
     """`sim` of new candidates (the embedder); the previews of the best ones without a vector are embedded for the
     picks to come (nothing waits for them). The service down — no audio term."""
     if not cands or not embedder.configured():
@@ -814,6 +964,8 @@ async def _sound(p: Profile, cands: list[build.Cand]) -> None:
             sim = await e.similarity([c.key for c in cands], p.vector_profile())
             for c in cands:
                 c.sim = sim.scores.get(c.key)
+            if not queue_previews:
+                return
             todo = sorted((c for c in cands if c.key in sim.missing and c.track.source == "dz"),
                           key=lambda c: -build.score(c, weights(), p))[:EMBED_NEW]
             urls = await asyncio.gather(*(build._preview(c.track) for c in todo))
@@ -892,9 +1044,16 @@ def _refill(sid: str, rt: Runtime, *, recover: bool = False) -> None:
     v2 = isinstance(profile, V2Profile)
     filtered = wf.active(st.filters)
     now = time.monotonic()
-    loaders = {source: load for source, load in _discovery_loaders(st.filters).items()
+    loaders = {source: load for source, load in _discovery_loaders(st.filters, rt).items()
                if source not in rt.discovery_retried} if filtered else {}
     admissions = [rt.discovery_after.get(source, 0) for source in loaders]
+    if st.filters.energy and embedder.configured():
+        wall = time.time()
+        due = [at for c in _energy_candidates(st, (c for pool in (st.pool, st.pool_relaxed, st.out)
+                                                  for c in pool.values()))
+               if c.key in st.energy_checks and (at := _energy_due(st, c.key)) is not None]
+        if due:
+            admissions.append(now + max(0.0, min(due) - wall))
     if not profile.empty and (not filtered or _refill_seeds(profile, st)):
         admissions.append(rt.refill_after)
     if not admissions:
@@ -910,6 +1069,8 @@ def _refill(sid: str, rt: Runtime, *, recover: bool = False) -> None:
                 await asyncio.sleep(delay)
             rt.refill_waiting = False
             log.info("wave %s: refill start strict=%d target=%d", sid, len(st.pool), POOL_HIGH)
+            async with rt.lock:
+                await _refresh_energy(rt)
             await _refill_discovery(sid, rt, loaders)
             while len(st.pool) < POOL_HIGH and time.monotonic() >= rt.refill_after:
                 if v2 or filtered:
@@ -1212,7 +1373,7 @@ async def _vectors(rt: Runtime) -> dict[str, list[float]]:
                     "dim": p.geometry.dim} if p.geometry else None
         for c in candidates:
             c.score = build.score(c, weights(), p)
-        if p.geometry:
+        if p.geometry and not st.filters.energy:
             todo = sorted((c for c in candidates if c.sim is None and c.track.source == "dz"),
                           key=lambda c: -c.score)[:EMBED_NEW]
             urls = await asyncio.gather(*(build._preview(c.track) for c in todo))
@@ -1594,7 +1755,7 @@ async def _start_pool(sid: str, rt: Runtime, gens: list[tuple[str, build.Gen]],
                       deadline: float) -> build.Cand | None:
     """Absorb sources as they answer; prefer a local candidate or verify a catalog pick by the deadline."""
     pending = {asyncio.create_task(build.run_generators({name: gen})) for name, gen in gens}
-    loaders = iter(_discovery_loaders(rt.state.filters).items())
+    loaders = iter(_discovery_loaders(rt.state.filters, rt).items())
 
     def start_discovery() -> asyncio.Task | None:
         if time.monotonic() < deadline:
@@ -1732,7 +1893,8 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             first.familiar = build.keep(first, profile, cfg) and first.familiar
             first.score = build.score(first, weights(), profile)
             if active:
-                await asyncio.gather(wf.prepare([first], filters), _fetch_energy(rt.state, [first]))
+                await wf.prepare([first], filters)
+                await _fetch_energy(rt.state, [first])
                 if not wf.matches(first, _first_filters(first, filters), energy=rt.state.energy):
                     rt.state.put(first)
                     first = None
@@ -1768,7 +1930,13 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         await _save(sid, rt, force=True)
     timings["_save"] = time.monotonic() - save_started
     if len(rt.state.pool) < POOL_HIGH:
-        _refill(sid, rt)
+        paged = PAGED_DISCOVERY.intersection(_discovery_loaders(filters, rt))
+        indexed_preview = rt.state.taste_model == "v2" and any(
+            c.key in rt.state.pcm_tried for c in rt.state.pool_relaxed.values())
+        if not added and (indexed_preview or any(source in rt.discovery_after for source in paged)):
+            _refill(sid, rt, recover=True)
+        else:
+            _refill(sid, rt)
     pending = _has_pending(rt) or (not active and not added)
     timings["total"] = time.monotonic() - total_started
     log.info("wave %s: start total=%.2fs build_profile=%.2f _gather/probe=%.2f _hand_out=%.2f _save=%.2f "

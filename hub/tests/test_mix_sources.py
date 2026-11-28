@@ -145,6 +145,20 @@ async def test_lastfm_tag_top_artists_is_normalized_and_cached(db, respx_mock: r
         "tag.gettopartists", "classical", "30", "test-key", "json")
 
 
+async def test_lastfm_tag_pages_cache_cursor_and_limit_independently(db, respx_mock: respx.MockRouter) -> None:
+    def respond(request):
+        page, limit = (request.url.params[k] for k in ("page", "limit"))
+        return httpx.Response(200, json={"topartists": {"artist": [{"name": f"Artist {page}-{limit}"}],
+                                                         "@attr": {"page": page, "totalPages": "2"}}})
+
+    route = respx_mock.get(LASTFM).mock(side_effect=respond)
+    assert await sources.lastfm_tag_top_artists_page("Jazz", 1, 8) == (["Artist 1-8"], 2)
+    assert await sources.lastfm_tag_top_artists_page("Jazz", 2, 8) == (["Artist 2-8"], None)
+    assert await sources.lastfm_tag_top_artists_page("Jazz", 1, 4) == (["Artist 1-4"], 2)
+    assert await sources.lastfm_tag_top_artists_page(" jazz ", 2, 8) == (["Artist 2-8"], None)
+    assert route.call_count == 3
+
+
 async def test_lastfm_tag_top_unknown_is_empty_and_cached(db, respx_mock: respx.MockRouter) -> None:
     route = respx_mock.get(LASTFM).respond(json={"error": 6, "message": "Tag not found"})
     for _ in range(2):

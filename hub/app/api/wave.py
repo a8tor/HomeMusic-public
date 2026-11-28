@@ -27,6 +27,7 @@ async def track_outs(s: AsyncSession, cands: list, user_id: int) -> list[WaveTra
     for c in cands:
         base = by_ref.get(c.track.ref)
         d = base.model_dump() if base is not None else c.track.model_dump()
+        d["preview_url"] = None  # waveform analysis is not a playback source
         if c.nd_song_id:
             d.update(owned=True, nd_song_id=c.nd_song_id, library_track_id=c.library_track_id or d.get("library_track_id"))
         g = wave.top_generator(c)

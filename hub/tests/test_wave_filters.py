@@ -25,11 +25,12 @@ async def env(wave_env, monkeypatch):
     monkeypatch.setattr(svc.deezer, "get_genres", AsyncMock(return_value=[]), raising=False)
     monkeypatch.setattr(svc.deezer, "genre_chart_tracks", AsyncMock(return_value=[]), raising=False)
     monkeypatch.setattr(wave.sources, "lastfm_configured", lambda: False)
+    monkeypatch.setattr(svc.deezer, "search_track_page", AsyncMock(return_value=([], None)), raising=False)
     return wave_env
 
 
 @pytest.mark.parametrize(("metadata", "cached", "expected"), [
-    ({}, None, "foreign"),
+    ({}, None, None),
     ({"source": "hm"}, None, "ru"),
     ({"title": "Песня"}, None, "ru"),
     ({"artist": "Кино"}, None, "ru"),
@@ -50,7 +51,8 @@ def test_detect_lang(metadata, cached, expected):
 
 @pytest.mark.parametrize(("tag", "expected"), [
     ("russian", "ru"), ("Russian-Classical", "ru"), ("russian speaking", "ru"),
-    ("not russian", "foreign"), ("russian cover", "foreign"), ("seen live", "foreign"),
+    ("not russian", None), ("russian cover", None), ("seen live", None),
+    ("english language", "foreign"), ("Spanish", "foreign"),
 ])
 async def test_artist_tag_infers_language_from_cached_metadata(env, monkeypatch, tag, expected):
     monkeypatch.setattr(wave.sources, "lastfm_configured", lambda: True)
@@ -217,8 +219,8 @@ async def test_discovery_fills_a_narrow_genre(env, monkeypatch):
     rock = tr(8400).model_copy(update={"genre": "Rock"})
     classical = [tr(8410 + i).model_copy(update={"genre": "Classical"}) for i in range(3)]
     fake_sources(monkeypatch, [rock])
-    search = AsyncMock(return_value=SearchResults(tracks=[*classical, rock]))
-    monkeypatch.setattr(svc.deezer, "search", search)
+    search = AsyncMock(return_value=([*classical, rock], None))
+    monkeypatch.setattr(svc.deezer, "search_track_page", search)
     client = env["client"]
 
     response = await client.post("/api/wave/start", json={"filters": {"genres": ["classical"]}})
@@ -233,8 +235,38 @@ async def test_discovery_fills_a_narrow_genre(env, monkeypatch):
     assert response.status_code == 200, response.text
     assert {t["ref"] for t in response.json()["tracks"]} == {t.ref for t in classical}
     assert response.json()["filter_relaxed"] == []
-    search.assert_awaited_once_with("classical", kinds=("track",), limit=wave.POOL_LOW)
+    search.assert_awaited_once_with("classical", 0, 12)
     await wave.settle(sid)
+
+
+async def test_language_only_wave_reaches_second_deezer_page(env, monkeypatch):
+    fake_sources(monkeypatch, [])
+    unknown = tr(8420, "Unknown Artist").model_copy(update={"title": "Unknown Song"})
+    proven = tr(8421, "French Artist").model_copy(update={"title": "Song", "preview_url": "https://preview.test"})
+    await cache_set(wave.sources.lastfm_artist_tags_cache_key(proven.artist), ["french language"], 60)
+    monkeypatch.setattr(wave.sources, "lastfm_configured", lambda: True)
+    monkeypatch.setattr(wave.sources, "lastfm_tag_top_artists_page", AsyncMock(return_value=([], None)))
+    monkeypatch.setattr(wave.sources, "lastfm_artist_tags", AsyncMock(return_value=[]))
+    monkeypatch.setattr(wave, "DISCOVERY_PAGE_RETRY_S", 0.01)
+
+    def page(query, offset, limit):
+        if query != "french music":
+            return [], None
+        return ([unknown], 1) if offset == 0 else ([proven], None)
+
+    search = AsyncMock(side_effect=page)
+    monkeypatch.setattr(svc.deezer, "search_track_page", search)
+    client = env["client"]
+    response = await client.post("/api/wave/start", json={"filters": {"lang": "foreign"}})
+    assert response.status_code == 200, response.text
+    start = response.json()
+    assert not start["tracks"] and start["pending"]
+    sid = start["session_id"]
+    await asyncio.wait_for(wave.settle(sid), timeout=3)
+    response = await client.post(f"/api/wave/{sid}/next", json={})
+    assert response.status_code == 200, response.text
+    assert [(t["ref"], t.get("preview_url")) for t in response.json()["add"]] == [(proven.ref, None)]
+    assert [c.args[1] for c in search.await_args_list if c.args[0] == "french music"] == [0, 1]
 
 
 async def test_discovery_respects_artist_diversity(env, monkeypatch):
@@ -297,7 +329,8 @@ async def test_discovery_is_off_without_filters(env, monkeypatch):
 async def test_discovery_failure_does_not_break_the_wave(env, monkeypatch, caplog):
     rock = tr(8600).model_copy(update={"genre": "Rock"})
     fake_sources(monkeypatch, [rock])
-    monkeypatch.setattr(svc.deezer, "search", AsyncMock(side_effect=RuntimeError("offline")))
+    monkeypatch.setattr(svc.deezer, "search_track_page", AsyncMock(side_effect=RuntimeError("offline")))
+    monkeypatch.setattr(wave, "DISCOVERY_MAX_PAGES", 1)
 
     response = await env["client"].post("/api/wave/start", json={"filters": {"genres": ["classical"]}})
     assert response.status_code == 200, response.text
@@ -335,7 +368,7 @@ async def test_discovery_skips_missing_deezer_genre(env, monkeypatch, caplog):
     fake_sources(monkeypatch, [])
     svc.deezer.get_genres.return_value = [{"id": 23, "name": "Pop"}]
     fallback = tr(8701).model_copy(update={"genre": "Indie"})
-    monkeypatch.setattr(svc.deezer, "search", AsyncMock(return_value=SearchResults(tracks=[fallback])))
+    monkeypatch.setattr(svc.deezer, "search_track_page", AsyncMock(return_value=([fallback], None)))
 
     response = await env["client"].post("/api/wave/start", json={"filters": {"genres": ["indie"]}})
     assert response.status_code == 200, response.text
@@ -359,8 +392,11 @@ async def test_genre_discovery_is_strict_and_survives_source_failure(env, monkey
     if failed == "chart":
         svc.deezer.genre_chart_tracks.side_effect = RuntimeError("chart offline")
     monkeypatch.setattr(wave.sources, "lastfm_configured", lambda: True)
-    names = AsyncMock(return_value=[tag.artist], side_effect=RuntimeError("lastfm offline") if failed == "lastfm" else None)
-    monkeypatch.setattr(wave.sources, "lastfm_tag_top_artists", names)
+    names = AsyncMock(return_value=([tag.artist], None),
+                      side_effect=RuntimeError("lastfm offline") if failed == "lastfm" else None)
+    monkeypatch.setattr(wave.sources, "lastfm_tag_top_artists_page", names)
+    monkeypatch.setattr(wave, "DISCOVERY_MAX_PAGES", 1)
+    monkeypatch.setattr(svc.deezer, "search_track_page", AsyncMock(return_value=([fallback], None)))
     top = AsyncMock(return_value=[tag, rock])
     monkeypatch.setattr(svc.deezer, "get_artist_top", top, raising=False)
     search = AsyncMock(side_effect=lambda q, *, kinds, limit: SearchResults(
@@ -384,7 +420,7 @@ async def test_genre_discovery_is_strict_and_survives_source_failure(env, monkey
     assert all(t["ref"] in {tag.ref, fallback.ref, *(t.ref for t in chart)} for t in batch["tracks"])
     assert batch["filter_relaxed"] == []
     svc.deezer.genre_chart_tracks.assert_awaited_once_with(21, limit=wave.POOL_LOW)
-    names.assert_awaited_once_with("classical")
+    names.assert_awaited_once_with("classical", 1, 8)
     if failed != "lastfm":
         top.assert_awaited_once_with("75", limit=wave.DISCOVERY_ARTIST_TOP)
     if failed:
@@ -395,8 +431,9 @@ async def test_genre_discovery_is_strict_and_survives_source_failure(env, monkey
 async def test_lastfm_discovery_caps_unique_artists_across_genres(env, monkeypatch):
     monkeypatch.setattr(wave.sources, "lastfm_configured", lambda: True)
     genres = WaveFilters(genres=["classical", "jazz"])
-    tags = AsyncMock(side_effect=lambda tag: ["Shared soloist", *(f"{tag} artist {i}" for i in range(12))])
-    monkeypatch.setattr(wave.sources, "lastfm_tag_top_artists", tags)
+    tags = AsyncMock(side_effect=lambda tag, page, limit: (
+        ["Shared soloist", *(f"{tag} artist {i}" for i in range(12))], None))
+    monkeypatch.setattr(wave.sources, "lastfm_tag_top_artists_page", tags)
 
     def search(name, *, kinds, limit):
         assert kinds == ("artist",)
@@ -411,9 +448,10 @@ async def test_lastfm_discovery_caps_unique_artists_across_genres(env, monkeypat
     monkeypatch.setattr(svc.deezer, "get_artist_top", top, raising=False)
     assert await wave._discovery_lastfm(genres) == []
     queried = [c.args[0] for c in lookup.await_args_list]
-    assert len(queried) == len(set(queried)) == wave.DISCOVERY_LASTFM_ARTISTS
+    # One duplicate across the two four-name pages uses no artist lookup.
+    assert len(queried) == len(set(queried)) == wave.DISCOVERY_LASTFM_ARTISTS - 1
     assert all(any(name.startswith(tag) for name in queried) for tag in ("classical", "jazz"))
-    assert [c.args[0] for c in top.await_args_list] == ["72"] * wave.DISCOVERY_LASTFM_ARTISTS
+    assert [c.args[0] for c in top.await_args_list] == ["72"] * len(queried)
 
 
 async def test_ru_composer_discovery_without_lastfm(env, monkeypatch):
@@ -425,19 +463,19 @@ async def test_ru_composer_discovery_without_lastfm(env, monkeypatch):
     })
     active = peak = 0
 
-    async def search(query, *, kinds, limit):
+    async def search(query, offset, limit):
         nonlocal active, peak
-        assert kinds == ("track",)
+        assert offset == 0
         active += 1
         peak = max(peak, active)
         try:
             await asyncio.sleep(0)
-            return SearchResults(tracks=[work, unrelated, crossover] if query == "Tchaikovsky" else [])
+            return ([work, unrelated, crossover] if query == "Tchaikovsky" else []), None
         finally:
             active -= 1
 
     lookup = AsyncMock(side_effect=search)
-    monkeypatch.setattr(svc.deezer, "search", lookup)
+    monkeypatch.setattr(svc.deezer, "search_track_page", lookup)
     response = await env["client"].post("/api/wave/start", json={"filters": {"genres": ["classical"], "lang": "ru"}})
     assert response.status_code == 200, response.text
     start = response.json()
@@ -447,7 +485,7 @@ async def test_ru_composer_discovery_without_lastfm(env, monkeypatch):
     assert unrelated.ref not in (state.pool.keys() | state.pool_relaxed.keys())
     assert crossover.ref not in state.pool and crossover.ref in state.pool_relaxed
     queries = [c for c in lookup.await_args_list if c.args[0] in wf.RU_COMPOSER_QUERIES]
-    assert len(queries) == 9 and all(c.kwargs["limit"] == 4 for c in queries)
+    assert len(queries) == 9 and all(c.args[2] == 4 for c in queries)
     assert peak == 3
     for filters in (WaveFilters(genres=["classical"]), WaveFilters(genres=["rock"], lang="ru")):
         assert "ru_composers" not in wave._discovery_loaders(filters)
@@ -476,7 +514,7 @@ async def test_ru_composer_metadata_requires_credits_and_respects_album_genre(en
     rock = candidate(8969, title="Glinka: Song", genre="Rock")
     rock_ru = WaveFilters(genres=["rock"], lang="ru")
     await wf.prepare([rock], rock_ru)
-    assert detect_lang(rock) == "foreign" and not matches(rock, rock_ru)
+    assert detect_lang(rock) is None and not matches(rock, rock_ru)
 
 
 async def test_ru_discovery_prefers_targeted_sources_and_checks_their_results(env, monkeypatch):
@@ -487,8 +525,9 @@ async def test_ru_discovery_prefers_targeted_sources_and_checks_their_results(en
     rock = tr(8953, "Группа").model_copy(update={"genre": "Rock"})
     hiphop = tr(8954, "Русский автор").model_copy(update={"genre": "Hip Hop"})
     monkeypatch.setattr(wave.sources, "lastfm_configured", lambda: True)
-    names = AsyncMock(side_effect=lambda tag: [classical.artist] if tag == "russian classical" else [])
-    monkeypatch.setattr(wave.sources, "lastfm_tag_top_artists", names)
+    names = AsyncMock(side_effect=lambda tag, page, limit: (
+        [classical.artist] if tag == "russian classical" else [], None))
+    monkeypatch.setattr(wave.sources, "lastfm_tag_top_artists_page", names)
     monkeypatch.setattr(wave.sources, "lastfm_artist_tags", AsyncMock(side_effect=lambda name, **kw:
                         ["russian classical"] if name == classical.artist else []))
     top = AsyncMock(return_value=[classical, foreign, rock])
@@ -498,10 +537,12 @@ async def test_ru_discovery_prefers_targeted_sources_and_checks_their_results(en
         if kinds == ("artist",):
             assert query == classical.artist
             return SearchResults(artists=[CatalogArtist(ref="dz:75", source="dz", id="75", name=query)])
-        return SearchResults(tracks=[hiphop, foreign, rock] if query == "русский рэп" else [])
+        raise AssertionError("track search must use pagination")
 
-    lookup = AsyncMock(side_effect=search)
-    monkeypatch.setattr(svc.deezer, "search", lookup)
+    lookup = AsyncMock(side_effect=lambda query, offset, limit: (
+        [hiphop, foreign, rock] if query == "русский рэп" else [], None))
+    monkeypatch.setattr(svc.deezer, "search_track_page", lookup)
+    monkeypatch.setattr(svc.deezer, "search", AsyncMock(side_effect=search))
     svc.deezer.get_genres.return_value = [{"id": 21, "name": "Classical"}]
     svc.deezer.genre_chart_tracks.return_value = [foreign]
 
@@ -519,11 +560,10 @@ async def test_ru_discovery_prefers_targeted_sources_and_checks_their_results(en
     assert [t["ref"] for t in batch["add"]] == [hiphop.ref]
     assert batch["filter_relaxed"] == []
     assert [c.args[0] for c in names.await_args_list] == ["russian classical", "russian hip hop"]
-    queries = [c for c in lookup.await_args_list if c.kwargs["kinds"] == ("track",)
-               and c.args[0] not in wf.RU_COMPOSER_QUERIES]
+    queries = [c for c in lookup.await_args_list if c.args[0] not in wf.RU_COMPOSER_QUERIES]
     assert [c.args[0] for c in queries] == [
         "russian classical", "русская классическая музыка", "russian hip hop", "русский рэп"]
-    assert sum(c.kwargs["limit"] for c in queries) == 2 * wave.POOL_LOW
+    assert all(c.args[1:] == (0, 12) for c in queries)
     await wave.settle(sid)
 
 
@@ -539,8 +579,8 @@ async def test_discovery_continues_after_start_deadline(env, monkeypatch):
         return []
 
     svc.deezer.genre_chart_tracks.side_effect = slow_chart
-    search = AsyncMock(return_value=SearchResults(tracks=[classical]))
-    monkeypatch.setattr(svc.deezer, "search", search)
+    search = AsyncMock(return_value=([classical], None))
+    monkeypatch.setattr(svc.deezer, "search_track_page", search)
     monkeypatch.setattr(wave, "START_FIRST_TIMEOUT_S", 0.5)
     response = await env["client"].post("/api/wave/start", json={"filters": {"genres": ["classical"]}})
     try:
@@ -596,7 +636,7 @@ async def test_refill_is_not_scheduled_twice(monkeypatch):
     rt = wave.Runtime(1, "balanced", wave.State(), profile=wave.Profile(user_id=1, now=wave.utcnow()))
     loader = AsyncMock(return_value=[])
     rt.state.filters = WaveFilters(genres=["rock"])
-    monkeypatch.setattr(wave, "_discovery_loaders", lambda filters: {"library": loader})
+    monkeypatch.setattr(wave, "_discovery_loaders", lambda filters, rt=None: {"library": loader})
     monkeypatch.setattr(wave, "_save", AsyncMock())
     wave._refill("test", rt)
     task = rt.refill_task
@@ -615,7 +655,7 @@ async def test_refill_respects_retry_pause(monkeypatch):
     rt = wave.Runtime(1, "balanced", wave.State(filters=WaveFilters(genres=["rock"])),
                       profile=wave.Profile(user_id=1, now=wave.utcnow()))
     loader = AsyncMock(return_value=[])
-    monkeypatch.setattr(wave, "_discovery_loaders", lambda filters: {"library": loader})
+    monkeypatch.setattr(wave, "_discovery_loaders", lambda filters, rt=None: {"library": loader})
     monkeypatch.setattr(wave, "_save", AsyncMock())
     wave._refill("test", rt)
     first = rt.refill_task
@@ -646,7 +686,7 @@ async def test_filtered_next_retries_cooling_source(env, monkeypatch, result):
         return initial if len(calls) == 1 else retried
 
     fake_sources(monkeypatch, [])
-    monkeypatch.setattr(wave, "_discovery_loaders", lambda filters: {"test": load})
+    monkeypatch.setattr(wave, "_discovery_loaders", lambda filters, rt=None: {"test": load})
     client = env["client"]
     response = await asyncio.wait_for(client.post("/api/wave/start", json={
         "filters": {"genres": ["classical"], "lang": "ru"},

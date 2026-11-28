@@ -92,7 +92,7 @@ class Store:
                 if row and not force:
                     status, old_source, old_model = row
                     if status in ("queued", "running") or (
-                        status == "done" and old_source == source and old_model == model
+                        status == "done" and (old_source == source or kind == "deezer_preview") and old_model == model
                     ):
                         known += 1
                         continue
