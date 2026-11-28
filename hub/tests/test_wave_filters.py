@@ -112,6 +112,11 @@ async def test_artist_enrichment_keeps_fast_result_when_another_times_out(env, m
     ("Estrada / диско", {"pop"}),
     ("Dream Pop / lo-fi / инди-фолк", {"indie", "pop"}),
     ("Jazz / блюз / соул", {"jazz"}),
+    ("джаз", {"jazz"}),
+    # blues/soul/funk alone (no jazz/джаз) must not match jazz: too broad, leaks electronic/funk tracks.
+    ("Blues / Soul / Funk", set()),
+    ("блюз, соул, фанк", set()),
+    ("Electro Funk", {"electronic"}),
     ("NeoClassical / OST / Саундтрек", {"classical"}),
     ("Postcard / happy / romance", set()),
     (None, set()),

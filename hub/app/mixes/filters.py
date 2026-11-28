@@ -56,7 +56,8 @@ GENRES: dict[GenreId, str] = {
     "hiphop": r"\b(?:hip ?hop|rap|trap|r b|rnb)\b|\b(?:хип ?хоп|рэп)",
     "pop": r"\b(?:pop|disco|estrada)\b|\b(?:поп|диско|эстрад)",
     "indie": r"\b(?:indie|shoegaze|dream pop|lo ?fi|folk|acoustic)\b|\b(?:инди|фолк)",
-    "jazz": r"\b(?:jazz|blues|soul|funk)\b|\b(?:джаз|блюз|соул|фанк)",
+    # blues/soul/funk dropped: those Last.fm tags are too broad and leak electronic/funk tracks into jazz.
+    "jazz": r"\bjazz\b|джаз",
     # Keep bare Last.fm tags, but exclude known non-classical compounds.
     "classical": (r"\b(?:classical|neoclassical|soundtrack|ost|orchestral|orchestras?|piano|"
                   r"klassik|klassisch(?:e[mnrs]?)?|symphon(?:y|ies)|symphonic (?:music|orchestras?|works?))\b|"
