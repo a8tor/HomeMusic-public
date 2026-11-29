@@ -11,7 +11,6 @@ from sqlite3 import SQLITE_BUSY
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
 
 from app.config import get_settings
 
@@ -42,12 +41,12 @@ def init_engine(db_path: Path | None = None) -> AsyncEngine:
     global _engine, _sessionmaker
     path = db_path or get_settings().db_path
     path.parent.mkdir(parents=True, exist_ok=True)
-    # StaticPool: избегаем conn pool overhead для SQLite (используем одно conn в потоке)
+    # File-backed SQLite in WAL mode supports many readers and one writer at a time.
+    # Writer contention is handled by busy_timeout (60 s) and the retries in session_scope().
+    # Sharing one connection under asyncio serializes statements and interleaves session transactions.
     _engine = create_async_engine(
         f"sqlite+aiosqlite:///{path.as_posix()}",
         connect_args={"timeout": 30},
-        # Используем StaticPool для более предсказуемого поведения с SQLite
-        poolclass=StaticPool,
     )
     event.listen(_engine.sync_engine, "connect", _set_pragmas)
     _sessionmaker = async_sessionmaker(_engine, expire_on_commit=False)
