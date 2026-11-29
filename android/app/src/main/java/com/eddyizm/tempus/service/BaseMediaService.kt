@@ -36,11 +36,8 @@ import com.eddyizm.tempus.homemusic.HomeTraffic
 import com.eddyizm.tempus.homemusic.QueueLoading
 import com.eddyizm.tempus.homemusic.HubSmart
 import com.eddyizm.tempus.homemusic.HubWave
-import com.eddyizm.tempus.equalizer.BuiltinBackend
-import com.eddyizm.tempus.equalizer.EqualizerBackend
 import com.eddyizm.tempus.equalizer.EqualizerManager
-import com.eddyizm.tempus.equalizer.ExternalBackend
-import com.eddyizm.tempus.equalizer.DefaultBackend
+import com.eddyizm.tempus.equalizer.EqualizerSync
 import androidx.mediarouter.media.MediaRouter
 import com.eddyizm.tempus.repository.QueueRepository
 import com.eddyizm.tempus.upnp.UpnpControlPoint
@@ -82,7 +79,8 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
     private var upnpPlayer: UpnpPlayer? = null
     private lateinit var bitmapLoader: SyncBitmapLoader
     private lateinit var networkCallback: CustomNetworkCallback
-    private lateinit var equalizerManager: EqualizerManager
+    private val equalizerManager = EqualizerManager()
+    private val equalizerSync = EqualizerSync(equalizerManager) { notifyEqualizerUpdated() }
     private val widgetUpdateHandler = Handler(Looper.getMainLooper())
     private var widgetUpdateScheduled = false
     // Set in onDestroy. restorePlayerFromQueue maps the saved queue on a background thread and
@@ -672,9 +670,7 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
             }
 
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                Log.d(TAG, "onAudioSessionIdChanged")
-                equalizerManager.attach(audioSessionId)
-                sendBroadcast(Intent(ACTION_EQUALIZER_UPDATED))
+                if (!serviceDestroyed) attachEqualizer(audioSessionId)
             }
         })
         if (player.isPlaying) {
@@ -805,6 +801,7 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
         super.onCreate()
 
         playerInitHook()
+        equalizerSync.start()
         initializeEqualizer()
         initializeNetworkListener()
         initializeUpnpRoutes()
@@ -824,7 +821,8 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
         MediaServiceExtensionRegistry.handler = null
         FavoriteRegistry.onChange = null
         releaseNetworkCallback()
-        equalizerManager.release(exoplayer.audioSessionId)
+        equalizerSync.close()
+        equalizerManager.release()
         ReplayGainUtil.release()
         stopWidgetUpdates()
         stopRadioHeaderChecks()
@@ -875,32 +873,17 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
         }
     }
 
-    private fun initializeEqualizer() {
+    private fun initializeEqualizer() = attachEqualizer(exoplayer.audioSessionId)
 
-        val equalizerBackend: EqualizerBackend =
-            when (Preferences.getSelectedEqualizer()) {
-            1 -> BuiltinBackend()
-            2 -> ExternalBackend()
-            else -> DefaultBackend()
-        }
+    fun reloadEqualizer() = attachEqualizer(exoplayer.audioSessionId)
 
-        equalizerManager = EqualizerManager(equalizerBackend, baseContext)
-        equalizerManager.attach(exoplayer.audioSessionId)
-        sendBroadcast(Intent(ACTION_EQUALIZER_UPDATED))
+    private fun attachEqualizer(audioSessionId: Int) {
+        equalizerManager.attach(audioSessionId)
+        notifyEqualizerUpdated()
     }
 
-    fun reloadEqualizer() {
-        equalizerManager.release(exoplayer.audioSessionId)
-
-        val backend: EqualizerBackend = when (Preferences.getSelectedEqualizer()) {
-            1 -> BuiltinBackend()
-            2 -> ExternalBackend()
-            else -> DefaultBackend()
-        }
-
-        equalizerManager = EqualizerManager(backend, baseContext)
-        equalizerManager.attach(exoplayer.audioSessionId)
-        sendBroadcast(Intent(ACTION_RELOAD_EQUALIZER))
+    private fun notifyEqualizerUpdated() {
+        sendBroadcast(Intent(ACTION_EQUALIZER_UPDATED).setPackage(packageName))
     }
 
     private fun initializeMediaLibrarySession(player: Player) {
@@ -1207,9 +1190,7 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
     }
 
     inner class LocalBinder : Binder() {
-        fun getEqualizerManager(): EqualizerManager {
-            return equalizerManager
-        }
+        internal fun getEqualizerSync(): EqualizerSync = equalizerSync
 
         fun getPlayer(): ExoPlayer {
             return exoplayer

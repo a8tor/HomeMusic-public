@@ -1182,3 +1182,22 @@ export interface WaveOut {
   pending: boolean;
   recorded?: PlayEventsOut | null;
 }
+
+export interface EqBand {
+  freq_hz: number;
+  gain_db: number;
+}
+
+export interface EqPreset {
+  id: number;
+  name: string;
+  bands: EqBand[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EqSettings {
+  enabled: boolean;
+  bands: EqBand[];
+  active_preset_id: number | null;
+}

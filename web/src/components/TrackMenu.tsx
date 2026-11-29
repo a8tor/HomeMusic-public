@@ -1,15 +1,17 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useAsync } from '../lib/hooks';
 import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 import { setDisliked, useDisliked, type DislikeTarget } from '../lib/dislikes';
 import { STANDALONE } from '../lib/embedded';
-import { addToQueue, next, playNext, stopListening, useListen, type ListenTrack } from '../lib/listen';
+import { attachAudioGraph } from '../lib/equalizer';
+import { addToQueue, listenAudio, next, playNext, stopListening, useListen, type ListenTrack } from '../lib/listen';
 import { canPlayAll } from '../lib/player';
 import { enc, navigate } from '../lib/router';
 import { useSession } from '../lib/session';
 import { attempt, confirmDialog } from '../lib/ui';
 import { artistSeed, canWave, startWave, trackSeed } from '../lib/wave';
+import { Equalizer } from './Equalizer';
 import { Icon, type IconName } from './Icon';
 import { PlaylistPicker, type PlaylistPick } from './pickers';
 import { IconButton, Sheet, cx } from './ui';
@@ -45,11 +47,19 @@ export interface MenuExtra {
  * (MIXES.md 3.2) — it keeps them out of mixes and «Моя волна»; set again, it is taken off. A track disliked while
  * the page's player plays it is skipped. */
 export function TrackMenuButton({ track, extra, className, inPlayer }: { track: MenuTrack; extra?: MenuExtra[]; className?: string; inPlayer?: boolean }) {
-  const [open, setOpen] = useState(false);
+  const [panel, setPanel] = useState<'menu' | 'equalizer' | null>(null);
+  const close = useCallback(() => setPanel(null), []);
+  const openEqualizer = () => {
+    const audio = listenAudio();
+    if (audio) attachAudioGraph(audio);
+    setPanel('equalizer');
+  };
   return (
     <>
-      <IconButton icon="more" label={`Ещё: «${track.title}»`} onClick={() => setOpen(true)} className={cx('text-muted hover:text-fg', className)} />
-      {open && createPortal(<TrackMenu track={track} extra={extra} inPlayer={inPlayer} onClose={() => setOpen(false)} />, document.body)}
+      <IconButton icon="more" label={`Ещё: «${track.title}»`} onClick={() => setPanel('menu')} className={cx('text-muted hover:text-fg', className)} />
+      {panel === 'menu' && createPortal(<TrackMenu track={track} extra={extra} inPlayer={inPlayer} onClose={close}
+        onEqualizer={inPlayer && STANDALONE ? openEqualizer : undefined} />, document.body)}
+      {panel === 'equalizer' && createPortal(<Equalizer onClose={close} />, document.body)}
     </>
   );
 }
@@ -78,7 +88,9 @@ async function addToPlaylist(track: MenuTrack, pick: PlaylistPick): Promise<bool
 }
 
 /** `inPlayer`: opened from a player (the mini player, `/player` and its queue): a wave started here is the player's. */
-function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extra?: MenuExtra[]; inPlayer?: boolean; onClose: () => void }) {
+function TrackMenu({ track, extra, inPlayer, onClose, onEqualizer }: {
+  track: MenuTrack; extra?: MenuExtra[]; inPlayer?: boolean; onClose: () => void; onEqualizer?: () => void;
+}) {
   const { me } = useSession();
   const trashPolicy = useAsync((signal) => api.libraryPolicy(signal), []);
   const trashDays = trashPolicy.data?.trash_days ?? 30;
@@ -143,6 +155,7 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
   return (
     <Sheet open onClose={onClose} title={`${track.artist} — ${track.title}`}>
       <div className="-mx-4 -my-3 flex flex-col py-1">
+        {onEqualizer && <MenuItem icon="volume" label="Эквалайзер" onClick={onEqualizer} />}
         {queueable && (
           <>
             <MenuItem

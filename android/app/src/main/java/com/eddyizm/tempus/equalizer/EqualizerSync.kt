@@ -1,0 +1,199 @@
+package com.eddyizm.tempus.equalizer
+
+import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.annotation.MainThread
+import com.eddyizm.tempus.App
+import com.eddyizm.tempus.homemusic.CatalogFavorites
+import com.eddyizm.tempus.homemusic.HubClient
+import com.eddyizm.tempus.homemusic.HubConfig
+import com.eddyizm.tempus.util.Preferences
+import com.google.gson.annotations.SerializedName
+import java.util.concurrent.Executors
+
+/** Main-thread state; all requests run serially on a worker, in user action order. */
+@MainThread
+internal class EqualizerSync(val manager: EqualizerManager, private val onChanged: () -> Unit) {
+    private data class Cache(
+        @SerializedName("presets") val presets: List<EqPreset>,
+        @SerializedName("settings") val settings: EqSettings
+    )
+
+    private val main = Handler(Looper.getMainLooper())
+    private val repository = EqualizerRepository()
+    private var account: String? = null
+    private var cache: Cache? = null
+    private var active = false
+    private var generation = 0L
+    private var curveRevision = 0L
+    private var enabledRevision = 0L
+    private val flush = Runnable { flushBands() }
+    private var pendingBands: List<EqBand>? = null
+    private val accountChanged = Runnable { if (active) refreshAccount() }
+    private val accountListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key in ACCOUNT_KEYS) {
+            main.removeCallbacks(accountChanged)
+            main.post(accountChanged)
+        }
+    }
+
+    val presets: List<EqPreset> get() = cache?.presets.orEmpty()
+    val activePresetId: Long? get() = cache?.settings?.activePresetId
+    val canManagePresets: Boolean get() = account != null
+    val sessionToken: Long get() = generation
+
+    fun isCurrentSession(token: Long): Boolean =
+        active && token == generation && account != null && account == CatalogFavorites.currentAccount()
+
+    fun start() {
+        active = true
+        if (HubConfig.isEnabled()) {
+            App.getInstance().preferences.registerOnSharedPreferenceChangeListener(accountListener)
+            refreshAccount()
+        }
+    }
+
+    fun close() {
+        flushBands()
+        active = false
+        App.getInstance().preferences.unregisterOnSharedPreferenceChangeListener(accountListener)
+        main.removeCallbacks(accountChanged)
+    }
+
+    private fun refreshAccount() {
+        val current = CatalogFavorites.currentAccount()
+        if (current == account) return
+        main.removeCallbacks(flush)
+        pendingBands = null
+        account = current
+        generation++
+        cache = current?.let { key ->
+            runCatching { Preferences.getEqualizerCache(key)?.let { HubClient.gson.fromJson(it, Cache::class.java) } }
+                .onFailure { Log.w(TAG, "Cannot read EQ cache", it) }.getOrNull()
+                ?: Cache(emptyList(), EqSettings(Preferences.isEqualizerEnabled(),
+                    EqualizerManager.BAND_FREQUENCIES_HZ.zip(EqualizerManager.readBandGains(), ::EqBand), null))
+        }
+        manager.useSettings(cache?.settings)
+        onChanged()
+        val curveAtLoad = curveRevision
+        val enabledAtLoad = enabledRevision
+        request("load", repository::load) { (presets, settings) ->
+            val local = checkNotNull(cache).settings
+            val loaded = if (curveRevision == curveAtLoad) settings else local
+            val merged = loaded.copy(enabled = if (enabledRevision == enabledAtLoad) settings.enabled else local.enabled)
+            manager.useSettings(merged)
+            store(Cache(presets, merged))
+        }
+    }
+
+    fun setBandGain(frequency: Int, gain: Float) {
+        if (manager.setBandGain(frequency, gain)) bandsChanged() else onChanged()
+    }
+
+    fun reset() {
+        if (manager.resetBandGains()) bandsChanged() else onChanged()
+    }
+
+    private fun bandsChanged() {
+        val local = cache ?: return
+        curveRevision++
+        val bands = manager.captureBands()
+        pendingBands = bands
+        main.removeCallbacks(flush)
+        main.postDelayed(flush, 500L)
+        store(local.copy(settings = local.settings.copy(bands = bands, activePresetId = null)),
+            notify = local.settings.activePresetId != null)
+    }
+
+    private fun flushBands() {
+        main.removeCallbacks(flush)
+        val bands = pendingBands ?: return
+        pendingBands = null
+        request("save bands", { repository.saveBands(it, bands) })
+    }
+
+    fun setEnabled(enabled: Boolean) {
+        if (!manager.setEnabled(enabled)) {
+            onChanged()
+            return
+        }
+        val local = cache ?: return
+        enabledRevision++
+        store(local.copy(settings = local.settings.copy(enabled = enabled)))
+        request("set enabled", { repository.setEnabled(it, enabled) })
+    }
+
+    fun applyPreset(id: Long) {
+        if (!manager.isAvailable) return
+        val local = cache ?: return
+        val preset = presets.firstOrNull { it.id == id } ?: return
+        main.removeCallbacks(flush)
+        pendingBands = null
+        val revision = ++curveRevision
+        val settings = local.settings.copy(bands = preset.bands, activePresetId = id)
+        manager.useSettings(settings)
+        store(local.copy(settings = settings))
+        request("apply preset", { repository.applyPreset(it, id) }) { remote ->
+            if (curveRevision == revision) {
+                val latest = checkNotNull(cache)
+                val applied = latest.settings.copy(bands = remote.bands, activePresetId = remote.activePresetId)
+                if (applied != latest.settings) {
+                    manager.useSettings(applied)
+                    store(latest.copy(settings = applied))
+                }
+            }
+        }
+    }
+
+    fun createPreset(name: String) {
+        val bands = manager.captureBands()
+        request("create preset", { repository.createPreset(it, name, bands) }, ::upsertPreset)
+    }
+
+    fun renamePreset(id: Long, name: String) =
+        request("rename preset", { repository.renamePreset(it, id, name) }, ::upsertPreset)
+
+    private fun upsertPreset(preset: EqPreset) {
+        val local = checkNotNull(cache)
+        store(local.copy(presets = (local.presets.filterNot { it.id == preset.id } + preset).sortedBy { it.name }))
+    }
+
+    fun deletePreset(id: Long) = request("delete preset", { repository.deletePreset(it, id) }) {
+        val local = checkNotNull(cache)
+        val settings = if (local.settings.activePresetId == id) local.settings.copy(activePresetId = null) else local.settings
+        store(Cache(local.presets.filterNot { it.id == id }, settings))
+    }
+
+    private fun store(value: Cache, notify: Boolean = true) {
+        val key = account ?: return
+        if (key != CatalogFavorites.currentAccount()) return
+        cache = value
+        Preferences.setEqualizerCache(key, HubClient.gson.toJson(value))
+        if (notify) onChanged()
+    }
+
+    private fun <T> request(label: String, call: (String) -> T, receive: ((T) -> Unit)? = null) {
+        val key = account ?: return
+        val requestGeneration = generation
+        worker.execute {
+            try {
+                val result = call(key)
+                if (receive != null) main.post {
+                    if (active && requestGeneration == generation && key == CatalogFavorites.currentAccount()) receive(result)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "EQ sync: $label failed", e)
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "EqualizerSync"
+        val ACCOUNT_KEYS = setOf("server", "user", "password", "homemusic_selected_music_server",
+            HubConfig.PREF_HUB_URL, HubConfig.PREF_HUB_LOCAL_URL)
+        // Process-scoped: a write from a closing service precedes the next service's load.
+        val worker = Executors.newSingleThreadExecutor()
+    }
+}

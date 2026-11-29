@@ -1,15 +1,7 @@
 import { isDesktop } from './desktop';
+import { isSameOriginAudioUrl, playingAudioGraph } from './equalizer';
 
-/** Smoothed-loudness source for the «Моя волна» glow (`components/WaveGlow.tsx`, mounted only by the desktop hero): an
- * `AnalyserNode` on the page player's `<audio>` (`createMediaElementSource`). Once connected, the sound of that element
- * goes only through the AudioContext, so this is careful:
- *  - only on a computer in a plain browser (`isDesktop()`): nothing else ever touches the `<audio>`, and inside the app
- *    the native player plays and the page has no sound,
- *  - the element is connected only while it is playing and the context is already `running` (a suspended context
- *    would make it silent) and plays from the same origin (a cross-origin source without CORS would be muted),
- *  - the context is resumed again on every `play` and when the browser suspends it,
- *  - `localStorage['hm-wave-audio'] = '0'` switches it off.
- * Without it the glow has no loudness input at all (a still, calm shape) — nothing else depends on it. */
+/** Loudness for the desktop «Моя волна» glow, measured after EQ in the page player's graph. */
 
 const FLAG = 'hm-wave-audio';
 
@@ -21,46 +13,50 @@ export function loudnessEnabled(): boolean {
   return true;
 }
 
-let ctx: AudioContext | null = null;
-let analyser: AnalyserNode | null = null;
-let source: MediaElementAudioSourceNode | null = null;
-let connecting = false;
-let buf: Float32Array<ArrayBuffer> | null = null;
+let loudness: {
+  context: AudioContext;
+  output: AudioNode;
+  analyser: AnalyserNode;
+  buf: Float32Array<ArrayBuffer>;
+} | null = null;
+let unavailable = false;
 
-/** Connects the analyser to `a` (once). Safe to call on every `playing`; does nothing when it isn't safe. */
-export async function attachLoudness(a: HTMLAudioElement): Promise<void> {
-  if (source || connecting || !loudnessEnabled() || a.paused || !a.src) return;
+/** The player handles source binding and resuming on play, playing and statechange. */
+export function attachLoudness(a: HTMLAudioElement) {
+  if (loudness || unavailable || !loudnessEnabled() || !isSameOriginAudioUrl(a.currentSrc || a.src)) return;
+  const graph = playingAudioGraph(a);
+  if (!graph) return;
+  const { context, output } = graph;
+  let analyser: AnalyserNode | undefined;
   try {
-    if (new URL(a.src, location.href).origin !== location.origin) return;
-  } catch { return; }
-  connecting = true;
-  try {
-    const c = new AudioContext();
-    if (c.state !== 'running') await c.resume().catch(() => undefined);
-    // Still not running (no user gesture yet): connecting would silence the player, so leave it as it is.
-    if (c.state !== 'running' || a.paused) { void c.close().catch(() => undefined); return; }
-    const an = c.createAnalyser();
-    an.fftSize = 1024;
-    an.smoothingTimeConstant = 0;
-    const src = c.createMediaElementSource(a);
-    src.connect(an);
-    an.connect(c.destination);
-    ctx = c; analyser = an; source = src;
-    buf = new Float32Array(new ArrayBuffer(an.fftSize * 4));
-    const wake = () => { if (c.state !== 'running') void c.resume().catch(() => undefined); };
-    a.addEventListener('play', wake);
-    a.addEventListener('playing', wake);
-    c.addEventListener('statechange', wake);
-  } catch (e) {
-    console.warn('Wave loudness is unavailable', e);
-  } finally {
-    connecting = false;
+    analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0;
+    const buf = new Float32Array(analyser.fftSize);
+    analyser.connect(context.destination);
+    output.connect(analyser);
+    output.disconnect(context.destination);
+    loudness = { context, output, analyser, buf };
+  } catch (error) {
+    // Leave the direct route from the filters intact if the optional analyser fails.
+    analyser?.disconnect();
+    unavailable = true;
+    console.warn('Wave loudness is unavailable', error);
   }
 }
 
 /** Instantaneous RMS of what plays, 0..1 (0 when not connected). The caller smooths it. */
 export function readRms(): number {
-  if (!analyser || !buf || ctx?.state !== 'running') return 0;
+  if (!loudness) return 0;
+  const { context, output, analyser, buf } = loudness;
+  if (!loudnessEnabled()) {
+    output.connect(context.destination);
+    output.disconnect(analyser);
+    analyser.disconnect();
+    loudness = null;
+    return 0;
+  }
+  if (!playingAudioGraph()) return 0;
   analyser.getFloatTimeDomainData(buf);
   let sum = 0;
   for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];

@@ -6,291 +6,290 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.text.InputFilter
+import android.text.InputType
 import android.view.Gravity
-import android.view.LayoutInflater
 import android.view.View
-import android.view.ViewGroup
-import android.widget.*
-import androidx.annotation.OptIn
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.media3.common.util.UnstableApi
 import com.eddyizm.tempus.R
+import com.eddyizm.tempus.equalizer.EqPreset
 import com.eddyizm.tempus.equalizer.EqualizerManager
+import com.eddyizm.tempus.equalizer.EqualizerSync
 import com.eddyizm.tempus.service.BaseMediaService
 import com.eddyizm.tempus.service.MediaService
 import com.eddyizm.tempus.ui.activity.MainActivity
 import com.eddyizm.tempus.util.Preferences
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import java.text.NumberFormat
+import kotlin.math.roundToInt
 
 @UnstableApi
-class EqualizerFragment : Fragment() {
-
-    private lateinit var activity: MainActivity
-    private lateinit var root: View
-    private lateinit var settingsToolbar: MaterialToolbar
-    private var equalizerManager: EqualizerManager? = null
-    private lateinit var eqBandsContainer: LinearLayout
+class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
+    private var equalizerSync: EqualizerSync? = null
+    private var renderedPresets: List<EqPreset>? = null
+    private val presetButtons = mutableMapOf<Long, RadioButton>()
+    private lateinit var presetsContainer: LinearLayout
+    private lateinit var savePresetButton: Button
+    private var serviceBound = false
+    private var showUnavailable = false
     private lateinit var eqSwitch: Switch
     private lateinit var resetButton: Button
-    private lateinit var safeSpace: Space
+    private lateinit var unavailableMessage: TextView
     private val bandSeekBars = mutableListOf<SeekBar>()
-    private var receiverRegistered = false
-
-    @OptIn(UnstableApi::class)
-    override fun onAttach(context: Context) {
-        super.onAttach(context)
-        activity = requireActivity() as MainActivity
-    }
-
-
+    private val gainFormat = NumberFormat.getNumberInstance().apply { maximumFractionDigits = 2 }
+    private val minGainDb = EqualizerManager.BAND_GAIN_RANGE_DB.start
+    private val maxGainDb = EqualizerManager.BAND_GAIN_RANGE_DB.endInclusive
 
     private val equalizerUpdatedReceiver = object : BroadcastReceiver() {
-        @OptIn(UnstableApi::class)
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == BaseMediaService.ACTION_EQUALIZER_UPDATED) {
-                initUI()
-                restoreEqualizerPreferences()
-            }
+            if (intent?.action == BaseMediaService.ACTION_EQUALIZER_UPDATED) refreshControls()
         }
     }
 
     private val connection = object : ServiceConnection {
-        @OptIn(UnstableApi::class)
-        override fun onServiceConnected(className: ComponentName, service: IBinder) {
-            val binder = service as BaseMediaService.LocalBinder
-            equalizerManager = binder.getEqualizerManager()
-            initUI()
-            restoreEqualizerPreferences()
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            equalizerSync = (service as BaseMediaService.LocalBinder).getEqualizerSync()
+            showUnavailable = true
+            refreshControls()
         }
 
-        override fun onServiceDisconnected(arg0: ComponentName) {
-            equalizerManager = null
+        override fun onServiceDisconnected(name: ComponentName) {
+            equalizerSync = null
+            showUnavailable = true
+            refreshControls()
         }
     }
 
-    @OptIn(UnstableApi::class)
     override fun onStart() {
         super.onStart()
-        Intent(requireContext(), MediaService::class.java).also { intent ->
-            intent.action = BaseMediaService.ACTION_BIND_EQUALIZER
-            requireActivity().bindService(intent, connection, Context.BIND_AUTO_CREATE)
-        }
-        if (!receiverRegistered) {
-            ContextCompat.registerReceiver(
-                requireContext(),
-                equalizerUpdatedReceiver,
-                IntentFilter(BaseMediaService.ACTION_EQUALIZER_UPDATED),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-            receiverRegistered = true
-        }
+        ContextCompat.registerReceiver(
+            requireContext(), equalizerUpdatedReceiver,
+            IntentFilter(BaseMediaService.ACTION_EQUALIZER_UPDATED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        val intent = Intent(requireContext(), MediaService::class.java)
+            .setAction(BaseMediaService.ACTION_BIND_EQUALIZER)
+        serviceBound = requireActivity().bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        showUnavailable = !serviceBound
+        refreshControls()
     }
 
-    @OptIn(UnstableApi::class)
     override fun onStop() {
+        requireContext().unregisterReceiver(equalizerUpdatedReceiver)
+        if (serviceBound) requireActivity().unbindService(connection)
+        serviceBound = false
+        equalizerSync = null
+        (requireActivity() as MainActivity).setBottomSheetVisibility(true)
         super.onStop()
-        requireActivity().unbindService(connection)
-        equalizerManager = null
-        if (receiverRegistered) {
-            try {
-                requireContext().unregisterReceiver(equalizerUpdatedReceiver)
-            } catch (_: Exception) {
-                // ignore if not registered
-            }
-            receiverRegistered = false
-        }
-
-        activity.setBottomSheetVisibility(true);
-    }
-
-    override fun onCreateView(
-        inflater: LayoutInflater, container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View {
-        root = inflater.inflate(R.layout.fragment_equalizer, container, false)
-        eqSwitch = root.findViewById(R.id.equalizer_switch)
-        eqSwitch.isChecked = Preferences.isEqualizerEnabled()
-        eqSwitch.jumpDrawablesToCurrentState()
-
-        initAppBar()
-
-        return root
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        eqBandsContainer = view.findViewById(R.id.eq_bands_container)
+        view.findViewById<MaterialToolbar>(R.id.equalizer_toolbar).setNavigationOnClickListener {
+            (requireActivity() as MainActivity).navController.navigateUp()
+        }
+        eqSwitch = view.findViewById(R.id.equalizer_switch)
+        eqSwitch.isSaveEnabled = false // Preferences is the source of truth for the checked state.
         resetButton = view.findViewById(R.id.equalizer_reset_button)
-        safeSpace = view.findViewById(R.id.equalizer_bottom_space)
+        presetsContainer = view.findViewById(R.id.eq_presets_container)
+        savePresetButton = view.findViewById(R.id.equalizer_save_preset_button)
+        savePresetButton.setOnClickListener {
+            val sync = equalizerSync ?: return@setOnClickListener
+            promptName(sync) { name -> sync.createPreset(name) }
+        }
+        val container = view.findViewById<LinearLayout>(R.id.eq_bands_container)
+        unavailableMessage = TextView(requireContext(), null, 0, R.style.BodyMedium).apply {
+            setPadding(0, 0, 0, dp(16))
+        }
+        container.addView(unavailableMessage)
+        EqualizerManager.BAND_FREQUENCIES_HZ.forEach { frequency ->
+            addBandSlider(container, frequency)
+        }
+        resetButton.setOnClickListener {
+            equalizerSync?.reset()
+            refreshControls()
+        }
+        refreshControls()
     }
 
-    private fun initUI() {
-        val manager = equalizerManager
-        val notSupportedView = view?.findViewById<LinearLayout>(R.id.equalizer_managed_externally_container)
-        val switchRow = view?.findViewById<View>(R.id.equalizer_switch_row)
+    override fun onDestroyView() {
+        bandSeekBars.clear()
+        presetButtons.clear()
+        renderedPresets = null
+        super.onDestroyView()
+    }
 
-        if (manager == null || manager.getNumberOfBands().toInt() == 0) {
-            switchRow?.visibility = View.GONE
-            resetButton.visibility = View.GONE
-            eqBandsContainer.visibility = View.GONE
-            safeSpace.visibility = View.GONE
-            notSupportedView?.visibility = View.VISIBLE
-            return
-        }
-
-        notSupportedView?.visibility = View.GONE
-        switchRow?.visibility = View.VISIBLE
-        resetButton.visibility = View.VISIBLE
-        eqBandsContainer.visibility = View.VISIBLE
-        safeSpace.visibility = View.VISIBLE
+    private fun refreshControls() {
+        val sync = equalizerSync
+        val manager = sync?.manager
+        val available = manager?.isAvailable == true
+        val enabled = manager?.isEnabled ?: Preferences.isEqualizerEnabled()
+        val gains = manager?.getBandGains() ?: EqualizerManager.readBandGains()
+        val oldAndroid = Build.VERSION.SDK_INT < Build.VERSION_CODES.P
+        unavailableMessage.setText(
+            if (oldAndroid) R.string.equalizer_unavailable_android_version else R.string.equalizer_unavailable_device
+        )
+        unavailableMessage.visibility = if (oldAndroid || (showUnavailable && !available)) View.VISIBLE else View.GONE
 
         eqSwitch.setOnCheckedChangeListener(null)
-        updateUiEnabledState(eqSwitch.isChecked)
-        eqSwitch.setOnCheckedChangeListener { _, isChecked ->
-            manager.setEnabled(isChecked)
-            Preferences.setEqualizerEnabled(isChecked)
-            updateUiEnabledState(isChecked)
+        eqSwitch.isChecked = enabled
+        eqSwitch.isEnabled = available
+        eqSwitch.setOnCheckedChangeListener { _, checked ->
+            sync?.setEnabled(checked)
+            refreshControls()
         }
-
-        createBandSliders()
-
-        resetButton.setOnClickListener {
-            resetEqualizer()
-            saveBandLevelsToPreferences()
+        resetButton.isEnabled = available && enabled
+        bandSeekBars.forEachIndexed { index, slider ->
+            slider.isEnabled = available && enabled
+            slider.progress = toProgress(gains[index])
         }
+        refreshPresets(sync, available)
     }
 
-    private fun updateUiEnabledState(isEnabled: Boolean) {
-        resetButton.isEnabled = isEnabled
-        bandSeekBars.forEach { it.isEnabled = isEnabled }
-    }
-
-    private fun formatDb(value: Int): String = if (value > 0) "+$value dB" else "$value dB"
-
-    private fun createBandSliders() {
-        val manager = equalizerManager ?: return
-        eqBandsContainer.removeAllViews()
-        bandSeekBars.clear()
-        val bands = manager.getNumberOfBands()
-        val bandLevelRange = manager.getBandLevelRange() ?: shortArrayOf(-1500, 1500)
-        val minLevelDb = bandLevelRange[0] / 100
-        val maxLevelDb = bandLevelRange[1] / 100
-
-        val savedLevels = Preferences.getEqualizerBandLevels(bands)
-        for (i in 0 until bands) {
-            val band = i.toShort()
-            val freq = manager.getCenterFreq(band) ?: 0
-
-            val row = LinearLayout(requireContext()).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    val topBottomMarginDp = 16
-                    topMargin = topBottomMarginDp.dpToPx(context)
-                    bottomMargin = topBottomMarginDp.dpToPx(context)
-                }
-                setPadding(0, 8, 0, 8)
-            }
-
-            val freqLabel = TextView(requireContext(), null, 0, R.style.LabelSmall).apply {
-                text = if (freq >= 1000) {
-                    if (freq % 1000 == 0) {
-                        "${freq / 1000} kHz"
-                    } else {
-                        String.format("%.1f kHz", freq / 1000f)
+    private fun refreshPresets(sync: EqualizerSync?, available: Boolean) {
+        val canManage = sync?.canManagePresets == true
+        savePresetButton.visibility = if (canManage) View.VISIBLE else View.GONE
+        val presets = sync?.presets.orEmpty()
+        if (renderedPresets != presets) {
+            renderedPresets = presets
+            presetsContainer.removeAllViews()
+            presetButtons.clear()
+            for (preset in presets) {
+                val row = LinearLayout(requireContext()).apply { gravity = Gravity.CENTER_VERTICAL }
+                val select = RadioButton(requireContext()).apply {
+                    text = preset.name
+                    setOnClickListener {
+                        equalizerSync?.applyPreset(preset.id)
+                        refreshControls()
                     }
-                } else {
-                    "$freq Hz"
                 }
-                gravity = Gravity.START
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f)
-            }
-            row.addView(freqLabel)
-
-            val initialLevelDb = (savedLevels.getOrNull(i) ?: (manager.getBandLevel(band) ?: 0)) / 100
-            val dbLabel = TextView(requireContext(), null, 0, R.style.LabelSmall).apply {
-                text = formatDb(initialLevelDb)
-                setPadding(12, 0, 0, 0)
-                gravity = Gravity.END
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f)
-            }
-
-            val seekBar = SeekBar(requireContext()).apply {
-                max = maxLevelDb - minLevelDb
-                progress = initialLevelDb - minLevelDb
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 6f)
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
-                        val thisLevelDb = progress + minLevelDb
-                        if (fromUser) {
-                            manager.setBandLevel(band, (thisLevelDb * 100).toShort())
-                            saveBandLevelsToPreferences()
-                        }
-                        dbLabel.text = formatDb(thisLevelDb)
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar) {}
-                    override fun onStopTrackingTouch(seekBar: SeekBar) {}
+                presetButtons[preset.id] = select
+                row.addView(select, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                row.addView(Button(requireContext()).apply {
+                    setText(R.string.equalizer_preset_edit)
+                    contentDescription = getString(R.string.equalizer_preset_manage, preset.name)
+                    setOnClickListener { managePreset(preset) }
                 })
+                presetsContainer.addView(row)
             }
-            bandSeekBars.add(seekBar)
-            row.addView(seekBar)
-            row.addView(dbLabel)
-            eqBandsContainer.addView(row)
+        }
+        for ((id, button) in presetButtons) {
+            button.isEnabled = available
+            button.isChecked = id == sync?.activePresetId
         }
     }
 
-    private fun resetEqualizer() {
-        val manager = equalizerManager ?: return
-        val bands = manager.getNumberOfBands()
-        val bandLevelRange = manager.getBandLevelRange() ?: shortArrayOf(-1500, 1500)
-        val minLevelDb = bandLevelRange[0] / 100
-        val midLevelDb = 0
+    private fun managePreset(preset: EqPreset) {
+        val sync = equalizerSync ?: return
+        val token = sync.sessionToken
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(preset.name)
+            .setItems(arrayOf(getString(R.string.equalizer_preset_rename), getString(R.string.equalizer_preset_delete))) { _, which ->
+                if (equalizerSync !== sync || !sync.isCurrentSession(token)) return@setItems
+                if (which == 0) {
+                    promptName(sync, preset.name) { name -> sync.renamePreset(preset.id, name) }
+                } else {
+                    MaterialAlertDialogBuilder(requireContext())
+                        .setMessage(getString(R.string.equalizer_preset_delete_confirm, preset.name))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.equalizer_preset_delete) { _, _ ->
+                            if (equalizerSync === sync && sync.isCurrentSession(token)) sync.deletePreset(preset.id)
+                        }
+                        .show()
+                }
+            }.show()
+    }
 
-        for (i in 0 until bands) {
-            manager.setBandLevel(i.toShort(), (0).toShort())
-            bandSeekBars.getOrNull(i)?.progress = midLevelDb - minLevelDb
+    private fun promptName(sync: EqualizerSync, initialName: String = "", submit: (String) -> Unit) {
+        val token = sync.sessionToken
+        val field = EditText(requireContext()).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            filters = arrayOf(InputFilter.LengthFilter(128))
+            setSingleLine(true)
+            setHint(R.string.equalizer_preset_name)
+            setText(initialName)
+            setSelection(length())
         }
-        Preferences.setEqualizerBandLevels(ShortArray(bands.toInt()))
-    }
-
-    private fun saveBandLevelsToPreferences() {
-        val manager = equalizerManager ?: return
-        val bands = manager.getNumberOfBands()
-        val levels = ShortArray(bands.toInt()) { i -> manager.getBandLevel(i.toShort()) ?: 0 }
-        Preferences.setEqualizerBandLevels(levels)
-    }
-
-    private fun restoreEqualizerPreferences() {
-        val manager = equalizerManager ?: return
-        eqSwitch.isChecked = Preferences.isEqualizerEnabled()
-        updateUiEnabledState(eqSwitch.isChecked)
-
-        val bands = manager.getNumberOfBands()
-        val bandLevelRange = manager.getBandLevelRange() ?: shortArrayOf(-1500, 1500)
-        val minLevelDb = bandLevelRange[0] / 100
-
-        val savedLevels = Preferences.getEqualizerBandLevels(bands)
-        for (i in 0 until bands) {
-            val savedDb = savedLevels[i] / 100
-            manager.setBandLevel(i.toShort(), (savedDb * 100).toShort())
-            bandSeekBars.getOrNull(i)?.progress = savedDb - minLevelDb
+        val container = LinearLayout(requireContext()).apply {
+            setPadding(dp(24), 0, dp(24), 0)
+            addView(field, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        val title = if (initialName.isEmpty()) R.string.equalizer_preset_save else R.string.equalizer_preset_rename
+        val dialog = MaterialAlertDialogBuilder(requireContext()).setTitle(title).setView(container)
+            .setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok, null).show()
+        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val name = field.text.toString().trim()
+            if (name.isEmpty()) {
+                field.error = getString(R.string.equalizer_preset_name_required)
+            } else {
+                if (equalizerSync === sync && sync.isCurrentSession(token)) submit(name)
+                dialog.dismiss()
+            }
         }
     }
 
-    private fun initAppBar() {
-        settingsToolbar = root.findViewById(R.id.equalizer_toolbar)
-        settingsToolbar.setNavigationOnClickListener { v ->
-            activity.navController.navigateUp()
+    private fun addBandSlider(container: LinearLayout, frequency: Int) {
+        val row = LinearLayout(requireContext()).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
         }
+        val frequencyLabel = TextView(requireContext(), null, 0, R.style.LabelSmall).apply {
+            text = if (frequency >= 1000) {
+                getString(R.string.equalizer_frequency_khz, frequency / 1000)
+            } else {
+                getString(R.string.equalizer_frequency_hz, frequency)
+            }
+        }
+        val gainLabel = TextView(requireContext(), null, 0, R.style.LabelSmall).apply {
+            gravity = Gravity.END
+            text = formatGain(0f)
+        }
+        val slider = SeekBar(requireContext()).apply {
+            contentDescription = frequencyLabel.text
+            max = toProgress(maxGainDb)
+            keyProgressIncrement = STEPS_PER_DB
+            progress = toProgress(0f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                    val gain = (progress + (minGainDb * STEPS_PER_DB).roundToInt()) / STEPS_PER_DB.toFloat()
+                    gainLabel.text = formatGain(gain)
+                    if (fromUser) equalizerSync?.setBandGain(frequency, gain)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+            })
+        }
+        bandSeekBars.add(slider)
+        row.addView(frequencyLabel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 2f))
+        row.addView(slider, LinearLayout.LayoutParams(0, WRAP_CONTENT, 6f))
+        row.addView(gainLabel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 2.5f))
+        container.addView(row)
     }
 
+    private fun toProgress(gainDb: Float): Int = ((gainDb - minGainDb) * STEPS_PER_DB).roundToInt()
+
+    private fun formatGain(gainDb: Float): String =
+        getString(R.string.equalizer_gain_db, (if (gainDb > 0f) "+" else "") + gainFormat.format(gainDb))
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    private companion object {
+        const val STEPS_PER_DB = 100
+    }
 }
-
-private fun Int.dpToPx(context: Context): Int =
-    (this * context.resources.displayMetrics.density).toInt()

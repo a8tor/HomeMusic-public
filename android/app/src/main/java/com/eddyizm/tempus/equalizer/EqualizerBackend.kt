@@ -1,22 +1,11 @@
 package com.eddyizm.tempus.equalizer
 
-import android.content.Context
-
 interface EqualizerBackend {
+    val isAvailable: Boolean
 
-    fun attach(audioSessionId: Int, context: Context): Boolean
-
-    fun release(audioSessionId: Int, context: Context)
-
-    fun setEnabled(enabled: Boolean)
-
-    fun getNumberOfBands(): Short
-
-    fun getBandLevelRange(): ShortArray?
-
-    fun getCenterFreq(band: Short): Int?
-
-    fun getBandLevel(band: Short): Short?
-
-    fun setBandLevel(band: Short, level: Short)
+    /** Frequencies and gains are paired by index, in ascending frequency order. */
+    fun attach(audioSessionId: Int, frequenciesHz: List<Int>, gainsDb: List<Float>, enabled: Boolean): Boolean
+    fun release()
+    fun setEnabled(enabled: Boolean): Boolean
+    fun setBandGain(freqHz: Int, gainDb: Float): Boolean
 }

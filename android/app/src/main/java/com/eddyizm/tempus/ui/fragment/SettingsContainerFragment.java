@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.res.Resources;
-import android.media.audiofx.AudioEffect;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -24,7 +23,6 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.appcompat.app.AppCompatDelegate;
-import androidx.core.content.ContextCompat;
 import androidx.core.os.LocaleListCompat;
 import androidx.lifecycle.Observer;
 import androidx.lifecycle.ViewModelProvider;
@@ -49,7 +47,6 @@ import com.eddyizm.tempus.BuildConfig;
 import com.eddyizm.tempus.R;
 import com.eddyizm.tempus.interfaces.DialogClickCallback;
 import com.eddyizm.tempus.interfaces.ScanCallback;
-import com.eddyizm.tempus.equalizer.EqualizerManager;
 import com.eddyizm.tempus.service.DownloaderService;
 import com.eddyizm.tempus.service.MediaService;
 import com.eddyizm.tempus.ui.activity.MainActivity;
@@ -90,7 +87,6 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
 
     private MediaService.LocalBinder mediaServiceBinder;
     private boolean isServiceBound = false;
-    private ActivityResultLauncher<Intent> equalizerResultLauncher;
 
     private final Set<String> expandedCategories = new HashSet<>();
 
@@ -109,11 +105,6 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-
-        equalizerResultLauncher = registerForActivityResult(
-                new ActivityResultContracts.StartActivityForResult(),
-                result -> {}
-        );
 
         directoryPickerLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
@@ -190,7 +181,6 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
 
         bindMediaService();
         actionBuiltinEqualizer();
-        actionEqualizerSelector();
         actionReplayGainPreamp();
 
         applyAccordionState();
@@ -275,11 +265,9 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
 
         resetVisibility(screen);
 
-        checkSystemEqualizer();
         checkCacheStorage();
         checkStorage();
         checkDownloadDirectory();
-        checkEqualizerBands();
         checkMusicLibrary();
         com.eddyizm.tempus.homemusic.HubSettings.applyVisibility(this);
 
@@ -359,31 +347,6 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
             }
         }
         return hasVisibleChild;
-    }
-
-    private void checkSystemEqualizer() {
-        Preference equalizer = findPreference("system_equalizer");
-        Preference builtinEqualizer = findPreference("builtin_equalizer");
-
-        int selectedEqValue = Preferences.getSelectedEqualizer();
-
-        if (builtinEqualizer != null) {
-            builtinEqualizer.setVisible(selectedEqValue == 1);
-        }
-
-        if (equalizer != null) {
-            Intent intent = new Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL);
-
-            if ((intent.resolveActivity(requireActivity().getPackageManager()) != null)) {
-                equalizer.setOnPreferenceClickListener(preference -> {
-                    equalizerResultLauncher.launch(intent);
-                    return true;
-                });
-                equalizer.setVisible(selectedEqValue == 2);
-            } else {
-                equalizer.setVisible(false);
-            }
-        }
     }
 
     private void checkCacheStorage() {
@@ -895,7 +858,6 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
         public void onServiceConnected(ComponentName name, IBinder service) {
             mediaServiceBinder = (MediaService.LocalBinder) service;
             isServiceBound = true;
-            checkEqualizerBands();
             applyAccordionState();
         }
 
@@ -911,17 +873,6 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
         intent.setAction(MediaService.ACTION_BIND_EQUALIZER);
         requireActivity().bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
         isServiceBound = true;
-    }
-
-    private void checkEqualizerBands() {
-        if (mediaServiceBinder != null) {
-            EqualizerManager eqManager = mediaServiceBinder.getEqualizerManager();
-            short numBands = eqManager.getNumberOfBands();
-            Preference appEqualizer = findPreference("app_equalizer");
-            if (appEqualizer != null) {
-                appEqualizer.setVisible(numBands > 0);
-            }
-        }
     }
 
     private void actionReplayGainPreamp() {
@@ -947,31 +898,6 @@ public class SettingsContainerFragment extends PreferenceFragmentCompat {
 
             return true;
         });
-    }
-
-    private void actionEqualizerSelector() {
-        final ListPreference selectedEqualizer = findPreference("selected_equalizer");
-        if (selectedEqualizer != null) {
-            selectedEqualizer.setSummary(selectedEqualizer.getEntry());
-            selectedEqualizer.setOnPreferenceChangeListener(
-                    (preference, newValue) -> {
-                        String newValStr = (String) newValue;
-                        int idx = selectedEqualizer.findIndexOfValue(newValStr);
-                        CharSequence newEntry = "";
-                        if (idx >= 0 && selectedEqualizer.getEntries() != null) {
-                            newEntry = selectedEqualizer.getEntries()[idx];
-                        }
-                        selectedEqualizer.setSummary(newEntry);
-                        Preferences.setSelectedEqualizer(newValStr);
-
-                        checkSystemEqualizer();
-
-                        Intent intent = new Intent(getContext().getApplicationContext(), MediaService.class);
-                        intent.setAction(MediaService.ACTION_RELOAD_EQUALIZER);
-                        ContextCompat.startForegroundService(getContext().getApplicationContext(), intent);
-                        return true;
-                    });
-        }
     }
 
     private void actionBuiltinEqualizer() {

@@ -189,6 +189,19 @@ object HubClient {
         })
     }
 
+    /** For synchronous Retrofit calls: use the same verified, pinned session as native Hub requests. */
+    @WorkerThread
+    internal fun <T> withAccountTransport(account: String, block: (String, okhttp3.Call.Factory) -> T): T =
+        withAccountSession(account) {
+            val session = checkNotNull(accountSession.get())
+            val base = session.base.trimEnd('/') + "/"
+            block(base, okhttp3.Call.Factory { request ->
+                check(request.url.toString().startsWith(base.toHttpUrl().toString()))
+                if (CatalogFavorites.currentAccount() != account) throw HubException("Hub account changed", 401)
+                fixedCookieHttp.newCall(request.newBuilder().header("Cookie", session.cookie).build())
+            })
+        }
+
     @JvmStatic
     val http: OkHttpClient by lazy {
         OkHttpClient.Builder()

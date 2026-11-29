@@ -653,3 +653,25 @@ class SmartHidden(Base):
     artist: Mapped[str] = mapped_column(String(256), default="", server_default="")
     title: Mapped[str] = mapped_column(String(256), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class EqualizerPreset(Base):
+    __tablename__ = "equalizer_presets"
+    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_equalizer_presets_user_name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    bands: Mapped[list[dict[str, int | float]]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class UserEqSettings(Base):
+    __tablename__ = "user_eq_settings"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    bands: Mapped[list[dict[str, int | float]]] = mapped_column(JSON)
+    active_preset_id: Mapped[int | None] = mapped_column(ForeignKey("equalizer_presets.id", ondelete="SET NULL"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

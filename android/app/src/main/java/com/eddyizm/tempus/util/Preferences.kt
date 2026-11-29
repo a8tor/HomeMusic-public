@@ -106,7 +106,6 @@ object Preferences {
     private const val ALLOW_PLAYLIST_DUPLICATES = "allow_playlist_duplicates"
     private const val HOME_SORT_PLAYLISTS = "home_sort_playlists"
     private const val DEFAULT_HOME_SORT_PLAYLISTS_SORT_ORDER = Constants.PLAYLIST_ORDER_BY_NAME
-    private const val SELECTED_EQUALIZER = "selected_equalizer"
     private const val EQUALIZER_ENABLED = "equalizer_enabled"
     private const val EQUALIZER_BAND_LEVELS = "equalizer_band_levels"
     private const val MINI_SHUFFLE_BUTTON_VISIBILITY = "mini_shuffle_button_visibility"
@@ -1056,6 +1055,13 @@ object Preferences {
         App.getInstance().preferences.edit().putString(HOME_SORT_PLAYLISTS, sortOrder).apply()
     }
 
+    internal fun getEqualizerCache(account: String): String? =
+        App.getInstance().preferences.getString("equalizer_hub_cache:$account", null)
+
+    internal fun setEqualizerCache(account: String, json: String) {
+        App.getInstance().preferences.edit().putString("equalizer_hub_cache:$account", json).apply()
+    }
+
     @JvmStatic
     fun setEqualizerEnabled(enabled: Boolean) {
         App.getInstance().preferences.edit().putBoolean(EQUALIZER_ENABLED, enabled).apply()
@@ -1064,17 +1070,6 @@ object Preferences {
     @JvmStatic
     fun isEqualizerEnabled(): Boolean {
         return App.getInstance().preferences.getBoolean(EQUALIZER_ENABLED, false)
-    }
-
-    @JvmStatic
-    fun getSelectedEqualizer(): Int {
-        return App.getInstance().preferences.getString(SELECTED_EQUALIZER, "0")!!.toInt()
-    }
-
-    @JvmStatic
-    fun setSelectedEqualizer(selectedEqualizer: String) {
-        App.getInstance().preferences.edit().putString(SELECTED_EQUALIZER, selectedEqualizer)
-            .apply()
     }
 
     @JvmStatic
@@ -1090,7 +1085,8 @@ object Preferences {
             return ShortArray(bandCount.toInt())
         }
         val parts = str.split(",")
-        if (parts.size < bandCount) return ShortArray(bandCount.toInt())
+        // Old hardware-specific bands cannot be mapped to the new grid by index.
+        if (parts.size != bandCount.toInt()) return ShortArray(bandCount.toInt())
         return ShortArray(bandCount.toInt()) { i -> parts[i].toShortOrNull() ?: 0 }
     }
 

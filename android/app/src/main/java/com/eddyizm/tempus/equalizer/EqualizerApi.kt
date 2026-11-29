@@ -1,0 +1,30 @@
+package com.eddyizm.tempus.equalizer
+
+import okhttp3.RequestBody
+import retrofit2.Call
+import retrofit2.http.Body
+import retrofit2.http.DELETE
+import retrofit2.http.GET
+import retrofit2.http.POST
+import retrofit2.http.PUT
+import retrofit2.http.Path
+
+internal interface EqualizerApi {
+    @GET("api/equalizer/presets")
+    fun presets(): Call<List<EqPreset>>
+
+    @POST("api/equalizer/presets")
+    fun createPreset(@Body body: EqPresetUpdate): Call<EqPreset>
+
+    @PUT("api/equalizer/presets/{id}")
+    fun updatePreset(@Path("id") id: Long, @Body body: EqPresetUpdate): Call<EqPreset>
+
+    @DELETE("api/equalizer/presets/{id}")
+    fun deletePreset(@Path("id") id: Long): Call<Void>
+
+    @GET("api/equalizer/settings")
+    fun settings(): Call<EqSettings>
+
+    @PUT("api/equalizer/settings")
+    fun updateSettings(@Body body: RequestBody): Call<EqSettings>
+}

@@ -71,6 +71,20 @@
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_marginTop="24dp"/>
 
+                <Button
+                    android:id="@+id/equalizer_save_preset_button"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_horizontal"
+                    android:text="@string/equalizer_preset_save"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/eq_presets_container"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
                 <Space
                     android:id="@+id/equalizer_bottom_space"
                     android:layout_width="match_parent"

@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage, isAbort, listenStreamUrl } from '../api/client';
 import type { LaunchOrigin, ListenOut } from '../api/types';
 import { startDownload } from './actions';
+import { attachAudioGraph, isSameOriginAudioUrl, prepareAudioGraph, releaseAudioGraph, restoreEqualizer, usesAudioGraph } from './equalizer';
 import { hubEvents } from './events';
 import { NATIVE_PLAYING_EVENT, canPlayAll, pauseNative, webPlayerShown } from './player';
 import { listeningAccount, newEventId, newLaunch, playEvent, routeContext, type Launch } from './plays';
@@ -150,6 +151,7 @@ export function useListen<T>(select: (s: ListenState) => T): T {
 }
 
 let audio: HTMLAudioElement | null = null;
+let audioEvents: AbortController | null = null;
 
 /** The page player's `<audio>` (null until the first track): `lib/waveAudio.ts` reads its loudness. */
 export const listenAudio = (): HTMLAudioElement | null => audio;
@@ -314,22 +316,29 @@ function el(): HTMLAudioElement {
   const a = new Audio();
   a.preload = 'auto';
   a.volume = state.volume;
+  audioEvents = new AbortController();
+  const { signal } = audioEvents;
+  const on = (type: keyof HTMLMediaElementEventMap, fn: () => void) => a.addEventListener(type, fn, { signal });
   const sync = () =>
     set({ position: pendingSeek || a.currentTime, duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : state.duration });
-  a.addEventListener('loadedmetadata', () => {
+  on('loadedmetadata', () => {
     if (pendingSeek > 0) {
       a.currentTime = Number.isFinite(a.duration) ? Math.min(pendingSeek, Math.max(0, a.duration - 0.1)) : pendingSeek;
       pendingSeek = 0;
     }
     sync();
   });
-  a.addEventListener('timeupdate', () => {
+  on('timeupdate', () => {
     sync();
     measurePrefetchPlayback(a);
   });
-  a.addEventListener('durationchange', sync);
-  a.addEventListener('play', pauseNative);
-  a.addEventListener('playing', () => {
+  on('durationchange', sync);
+  on('play', () => {
+    pauseNative();
+    prepareAudioGraph(a);
+  });
+  on('playing', () => {
+    attachAudioGraph(a);
     set({ phase: 'playing', error: null });
     measurePrefetchPlayback(a);
     refreshInfo();
@@ -340,37 +349,36 @@ function el(): HTMLAudioElement {
     prefetchSample = null;
     if (played?.started) { accrue(played); played.anchor = null; checkpoint(); }
   };
-  a.addEventListener('seeking', suspendClock);
-  a.addEventListener('seeked', () => {
+  on('seeking', suspendClock);
+  on('seeked', () => {
     if (played?.started && !a.paused && a.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) played.anchor = performance.now();
     measurePrefetchPlayback(a);
   });
-  a.addEventListener('waiting', () => {
+  on('waiting', () => {
     suspendClock();
     if (state.phase === 'playing') set({ phase: 'loading' });
   });
   // Pauses from outside (audio focus, lock screen); switching tracks also fires one, during 'resolving'.
-  a.addEventListener('pause', () => {
+  on('pause', () => {
     suspendClock();
     if (!a.ended && (state.phase === 'playing' || state.phase === 'loading')) set({ phase: 'paused' });
   });
   // the same element plays on: it was unlocked by the first tap, so the next track may start without one
-  a.addEventListener('ended', () => {
+  on('ended', () => {
     reportEnd(true);
     if (state.repeat === 'one') start(state.queue, state.index, true);
     else if (hasNext(state)) start(state.queue, state.index + 1, true);
     else if (state.repeat === 'all' && !onWave()) start(state.queue, 0, true);
     else set({ phase: 'ended' });
   });
-  a.addEventListener('error', () => {
+  on('error', () => {
     const track = state.track;
     if (!a.getAttribute('src') || !track) return;
     const code = a.error?.code;
     if (code === 2 && streamRetry.ref === track.ref && streamRetry.count < STREAM_RETRIES) {
       streamRetry.count++;
       set({ phase: 'loading', error: null });
-      loadStream(a, track.ref, streamRetry.count, resolving);
-      play(a);
+      play(loadStream(a, track.ref, streamRetry.count, resolving));
       return;
     }
     reportEnd(false, true);
@@ -386,14 +394,14 @@ function el(): HTMLAudioElement {
 function play(a: HTMLAudioElement) {
   // NotAllowedError (no user gesture): wait for the play button; AbortError: a newer track or a pause won.
   a.play().catch((e: unknown) => {
-    if ((e as Error)?.name === 'NotAllowedError') set({ phase: 'paused' });
+    if (audio === a && (e as Error)?.name === 'NotAllowedError') set({ phase: 'paused' });
   });
+  prepareAudioGraph(a);
 }
 
 /** `auto`: reached by the previous track ending; a track that can't be played is then skipped. */
 function start(queue: readonly ListenTrack[], index: number, auto = false, position = 0, autoplay = true) {
   const track = queue[index];
-  const a = el();
   reportEnd();
   // a recommendation of the smart shuffle reports under its session, the playlist's own songs under their list
   played = { ref: track.ref, context: track.rec ? `smart:${track.rec.session}` : listContext, launch: listLaunch, started: false, playbackId: newEventId(), listenedMs: 0, anchor: null, account: listeningAccount() };
@@ -406,7 +414,7 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   prefetchPlayedS = 0;
   prefetchPlayback++;
   set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, position, duration: track.duration_s ?? 0 });
-  loadStream(a, track.ref, 0, ctl);
+  const a = loadStream(el(), track.ref, 0, ctl);
   if (autoplay) play(a);
   else a.load();
   mediaSession(track);
@@ -425,23 +433,42 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
       }
       if (auto && e instanceof ApiError && e.status === 404 && hasNext(state)) return void start(state.queue, state.index + 1, true);
       set({ phase: 'error', error: errorMessage(e) });
-      a.pause();
+      audio?.pause();
     },
   );
 }
 
-function loadStream(a: HTMLAudioElement, ref: string, retry: number, ctl: AbortController | null) {
+function loadStream(a: HTMLAudioElement, ref: string, retry: number, ctl: AbortController | null): HTMLAudioElement {
   const wave = onWave();
   const url = listenStreamUrl(ref, retry, prefetchPolicy().mobile, wave);
-  a.src = url;
+  if (usesAudioGraph(a) && !isSameOriginAudioUrl(url)) {
+    // A MediaElementAudioSourceNode takes over permanently. Use a fresh element for direct playback.
+    const { muted, defaultPlaybackRate, playbackRate } = a;
+    if (retry && !pendingSeek) pendingSeek = state.position;
+    audioEvents?.abort();
+    releaseAudioGraph(a);
+    a.pause();
+    a.removeAttribute('src');
+    a.load();
+    audio = null;
+    a = el();
+    a.muted = muted;
+    a.defaultPlaybackRate = defaultPlaybackRate;
+    a.src = url;
+    a.playbackRate = playbackRate;
+  } else {
+    a.src = url;
+  }
   // The media element cannot expose HTTP headers. Read them with a bounded range request, not a full download.
-  if (!wave || !ctl) return;
-  void fetch(url, { headers: { Range: 'bytes=0-0', 'X-HomeMusic-Prefetch': '1' }, signal: ctl.signal }).then((res) => {
-    if (res.headers.get('X-HomeMusic-Listen-Kind') === 'preview' && streamRetry.count === retry) {
-      skipWaveTrack(ctl, true);
-    }
-    return res.body?.cancel();
-  }).catch(() => { /* full=1 and the metadata check still protect playback. */ });
+  if (wave && ctl) {
+    void fetch(url, { headers: { Range: 'bytes=0-0', 'X-HomeMusic-Prefetch': '1' }, signal: ctl.signal }).then((res) => {
+      if (res.headers.get('X-HomeMusic-Listen-Kind') === 'preview' && streamRetry.count === retry) {
+        skipWaveTrack(ctl, true);
+      }
+      return res.body?.cancel();
+    }).catch(() => { /* full=1 and the metadata check still protect playback. */ });
+  }
+  return a;
 }
 
 function skipWaveTrack(ctl: AbortController, preview: boolean) {
@@ -855,6 +882,7 @@ function persistListening(force = false) {
 
 /** Restore only after /me confirms the account. Native Android playback owns its own session. */
 export function restoreListening(account: number | null) {
+  restoreEqualizer(account);
   if (sessionAccount === account) return;
   if (sessionAccount !== null) stopListening();
   sessionAccount = account;
