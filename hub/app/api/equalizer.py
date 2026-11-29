@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from sqlite3 import SQLITE_CONSTRAINT_UNIQUE
 from typing import Annotated
@@ -9,14 +10,15 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, field_validator
-from sqlalchemy import select, update
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, ValidationError, field_validator
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import current_user
 from app.db import get_session
-from app.models import EqualizerPreset, User, UserEqSettings
+from app.models import AndroidEqRoutePreset, EqualizerPreset, User, UserEqSettings, utcnow
 
 EQ_FREQS_HZ = (60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000)
 EQ_GAIN_MIN_DB = -15.0
@@ -90,6 +92,47 @@ class SettingsUpdateIn(BaseModel):
         if value is None:
             raise ValueError("must not be null")
         return value
+
+
+_ROUTE_KEY = TypeAdapter(Annotated[str, Field(pattern=r"^(?:speaker|wired|bluetooth|usb)(?::[A-Za-z0-9:._-]{1,120})?$")])
+_BLUETOOTH_MAC = re.compile(r"bluetooth:(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}")
+
+
+def _validated_route_key(route_key: str) -> str:
+    # Fail before running the authentication and session dependencies.
+    try:
+        key = _ROUTE_KEY.validate_python(route_key)
+    except ValidationError as exc:
+        raise RequestValidationError([
+            {**error, "loc": ("path", "route_key", *error["loc"])} for error in exc.errors()
+        ]) from exc
+    if _BLUETOOTH_MAC.fullmatch(key):
+        return f"bluetooth:{key.split(':', 1)[1].upper()}"
+    return key
+
+
+RouteKey = Annotated[str, Depends(_validated_route_key)]
+
+
+class RoutePresetIn(BaseModel):
+    preset_id: StrictInt
+    route_label: str | None = None
+
+    @field_validator("route_label")
+    @classmethod
+    def normalize_label(cls, value: str | None) -> str | None:
+        return value[:128] if value else None
+
+
+class RoutePresetOut(BaseModel):
+    route_key: str
+    route_label: str | None
+    preset_id: int
+    preset_name: str
+
+
+class RoutePresetsOut(BaseModel):
+    items: list[RoutePresetOut]
 
 
 class _EqualizerRoute(APIRoute):
@@ -205,3 +248,37 @@ async def update_settings(body: SettingsUpdateIn, user: User = Depends(current_u
         setattr(settings, field, value)
     await s.flush()
     return SettingsOut.model_validate(settings)
+
+
+@router.get("/route-presets", response_model=RoutePresetsOut)
+async def list_route_presets(user: User = Depends(current_user),
+                             s: AsyncSession = Depends(get_session, scope="function")):
+    route = AndroidEqRoutePreset
+    result = await s.execute(select(route.route_key, route.route_label, route.preset_id,
+                                    EqualizerPreset.name.label("preset_name"))
+                             .join(EqualizerPreset, route.preset_id == EqualizerPreset.id)
+                             .where(route.user_id == user.id, EqualizerPreset.user_id == user.id)
+                             .order_by(route.route_key))
+    return {"items": result.mappings().all()}
+
+
+@router.put("/route-presets/{route_key:path}", response_model=RoutePresetOut)
+async def upsert_route_preset(route_key: RouteKey, body: RoutePresetIn, user: User = Depends(current_user),
+                              s: AsyncSession = Depends(get_session, scope="function")):
+    preset = await _owned_preset(s, user.id, body.preset_id)
+    route = AndroidEqRoutePreset
+    stmt = insert(route).values(user_id=user.id, route_key=route_key, route_label=body.route_label, preset_id=preset.id)
+    await s.execute(stmt.on_conflict_do_update(
+        index_elements=[route.user_id, route.route_key],
+        set_={"route_label": stmt.excluded.route_label, "preset_id": stmt.excluded.preset_id, "updated_at": utcnow()},
+    ))
+    return RoutePresetOut(route_key=route_key, route_label=body.route_label, preset_id=preset.id, preset_name=preset.name)
+
+
+@router.delete("/route-presets/{route_key:path}", status_code=204)
+async def delete_route_preset(route_key: RouteKey, user: User = Depends(current_user),
+                              s: AsyncSession = Depends(get_session, scope="function")) -> Response:
+    await s.execute(delete(AndroidEqRoutePreset).where(
+        AndroidEqRoutePreset.user_id == user.id, AndroidEqRoutePreset.route_key == route_key,
+    ))
+    return Response(status_code=204)

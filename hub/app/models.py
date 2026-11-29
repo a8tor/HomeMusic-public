@@ -675,3 +675,15 @@ class UserEqSettings(Base):
     bands: Mapped[list[dict[str, int | float]]] = mapped_column(JSON)
     active_preset_id: Mapped[int | None] = mapped_column(ForeignKey("equalizer_presets.id", ondelete="SET NULL"))
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class AndroidEqRoutePreset(Base):
+    __tablename__ = "android_eq_route_presets"
+    __table_args__ = (UniqueConstraint("user_id", "route_key", name="uq_android_eq_route_presets_user_route"),)
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    route_key: Mapped[str] = mapped_column(String(191), primary_key=True)
+    route_label: Mapped[str | None] = mapped_column(String(128))
+    preset_id: Mapped[int] = mapped_column(ForeignKey("equalizer_presets.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
