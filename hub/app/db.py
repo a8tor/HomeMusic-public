@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from sqlite3 import SQLITE_BUSY
 
@@ -68,30 +68,43 @@ def sessionmaker() -> async_sessionmaker[AsyncSession]:
     return _sessionmaker
 
 
+async def _retry_sqlite_busy[T](operation: Callable[[], Awaitable[T]]) -> T:
+    try:
+        return await operation()
+    except OperationalError as first_error:
+        if not sqlite_busy(first_error):
+            raise
+        for attempt in range(5):
+            await asyncio.sleep(0.1 * 2**attempt)
+            try:
+                return await operation()
+            except OperationalError as retry_error:
+                if not sqlite_busy(retry_error):
+                    raise
+        raise first_error
+
+
 @asynccontextmanager
 async def session_scope() -> AsyncIterator[AsyncSession]:
-    """Session that commits on success and rolls back on error.
-    
-    Retries on SQLITE_BUSY with exponential backoff (up to 5 attempts, max 6.4s).
-    """
-    max_retries = 5
-    
-    for attempt in range(max_retries + 1):
+    """Commit on success without replaying the caller's block on any error."""
+    async with AsyncExitStack() as stack:
+        async def open_session() -> AsyncSession:
+            return await stack.enter_async_context(sessionmaker()())
+
+        s = await _retry_sqlite_busy(open_session)
         try:
-            async with sessionmaker()() as s:
-                try:
-                    yield s
-                    await s.commit()
-                    return
-                except BaseException:
-                    await s.rollback()
-                    raise
-        except OperationalError as e:
-            if sqlite_busy(e) and attempt < max_retries:
-                # Exponential backoff: 100ms, 200ms, 400ms, 800ms, 1600ms, 3200ms
-                wait_time = (100 * (2 ** attempt)) / 1000
-                await asyncio.sleep(wait_time)
-                continue
+            yield s
+            # A new session after rollback would commit none of this session's work.
+            await s.commit()
+        except BaseException as error:
+            try:
+                await _retry_sqlite_busy(s.rollback)
+            except Exception as cleanup_error:
+                error.add_note(f"Session rollback failed: {cleanup_error!r}")
+            try:
+                await stack.aclose()
+            except Exception as cleanup_error:
+                error.add_note(f"Session close failed: {cleanup_error!r}")
             raise
 
 
