@@ -27,4 +27,13 @@ internal interface EqualizerApi {
 
     @PUT("api/equalizer/settings")
     fun updateSettings(@Body body: RequestBody): Call<EqSettings>
+
+    @GET("api/equalizer/route-presets")
+    fun routePresets(): Call<EqRoutePresetList>
+
+    @PUT("api/equalizer/route-presets/{route_key}")
+    fun putRoutePreset(@Path("route_key") routeKey: String, @Body body: EqRoutePresetUpdate): Call<EqRoutePreset>
+
+    @DELETE("api/equalizer/route-presets/{route_key}")
+    fun deleteRoutePreset(@Path("route_key") routeKey: String): Call<Void>
 }

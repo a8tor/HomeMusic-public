@@ -5,6 +5,7 @@ import android.app.PendingIntent.FLAG_IMMUTABLE
 import android.app.PendingIntent.FLAG_UPDATE_CURRENT
 import android.content.Context
 import android.content.Intent
+import android.media.AudioTrack
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -20,8 +21,14 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioOutput
+import androidx.media3.exoplayer.audio.AudioOutputProvider.OutputConfig
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutput
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioOutput
+import androidx.media3.exoplayer.audio.ForwardingAudioOutputProvider
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
 import androidx.media3.session.*
@@ -38,6 +45,8 @@ import com.eddyizm.tempus.homemusic.HubSmart
 import com.eddyizm.tempus.homemusic.HubWave
 import com.eddyizm.tempus.equalizer.EqualizerManager
 import com.eddyizm.tempus.equalizer.EqualizerSync
+import com.eddyizm.tempus.equalizer.OutputRoute
+import com.eddyizm.tempus.equalizer.RouteWatcher
 import androidx.mediarouter.media.MediaRouter
 import com.eddyizm.tempus.repository.QueueRepository
 import com.eddyizm.tempus.upnp.UpnpControlPoint
@@ -80,7 +89,14 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
     private lateinit var bitmapLoader: SyncBitmapLoader
     private lateinit var networkCallback: CustomNetworkCallback
     private val equalizerManager = EqualizerManager()
-    private val equalizerSync = EqualizerSync(equalizerManager) { notifyEqualizerUpdated() }
+    private val equalizerSync = EqualizerSync(equalizerManager) {
+        applyEqualizerRoute()
+        notifyEqualizerUpdated()
+    }
+    private val routeHandler = Handler(Looper.getMainLooper())
+    private var routeWatcher: RouteWatcher? = null
+    private var playbackAudioTrack: AudioTrack? = null
+    private var outputRoute: OutputRoute? = null
     private val widgetUpdateHandler = Handler(Looper.getMainLooper())
     private var widgetUpdateScheduled = false
     // Set in onDestroy. restorePlayerFromQueue maps the saved queue on a background thread and
@@ -670,7 +686,9 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
             }
 
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                if (!serviceDestroyed) attachEqualizer(audioSessionId)
+                if (serviceDestroyed) return
+                observeAudioRoute(audioSessionId)
+                attachEqualizer(audioSessionId)
             }
         })
         if (player.isPlaying) {
@@ -801,6 +819,14 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
         super.onCreate()
 
         playerInitHook()
+        outputRoute = runCatching {
+            Preferences.getEqualizerLastRouteKey()?.let(OutputRoute::fromKey)?.let {
+                if (it.category == "bluetooth" && !OutputRoute.canReadBluetoothAddress(this)) {
+                    it.copy(deviceKey = null)
+                } else it
+            }
+        }.onFailure { Log.w(TAG, "Cannot restore EQ route", it) }.getOrNull()
+        observeAudioRoute(exoplayer.audioSessionId)
         equalizerSync.start()
         initializeEqualizer()
         initializeNetworkListener()
@@ -821,6 +847,10 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
         MediaServiceExtensionRegistry.handler = null
         FavoriteRegistry.onChange = null
         releaseNetworkCallback()
+        routeHandler.removeCallbacksAndMessages(null)
+        routeWatcher?.release()
+        routeWatcher = null
+        playbackAudioTrack = null
         equalizerSync.close()
         equalizerManager.release()
         ReplayGainUtil.release()
@@ -878,8 +908,54 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
     fun reloadEqualizer() = attachEqualizer(exoplayer.audioSessionId)
 
     private fun attachEqualizer(audioSessionId: Int) {
+        applyEqualizerRoute()
         equalizerManager.attach(audioSessionId)
         notifyEqualizerUpdated()
+    }
+
+    private fun applyEqualizerRoute() {
+        try {
+            equalizerManager.applyOutputRoute(outputRoute, equalizerSync.routePresets, equalizerSync.presets)
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot apply EQ route preset", e)
+        }
+    }
+
+    private fun observeAudioRoute(audioSessionId: Int) {
+        routeWatcher?.release()
+        routeWatcher = RouteWatcher(this) { route ->
+            if (!serviceDestroyed) {
+                outputRoute = route
+                runCatching { Preferences.setEqualizerLastRouteKey(route?.routeKey) }
+                    .onFailure { Log.w(TAG, "Cannot save EQ route", it) }
+                applyEqualizerRoute()
+                notifyEqualizerUpdated()
+            }
+        }
+        watchPlaybackTrack(audioSessionId)
+    }
+
+    private fun watchPlaybackTrack(audioSessionId: Int) {
+        try {
+            routeWatcher?.watch(playbackAudioTrack?.takeIf { it.audioSessionId == audioSessionId })
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot observe playback AudioTrack", e)
+        }
+    }
+
+    // Media3 creates and replaces AudioTracks on its playback thread; the EQ and watcher live on main.
+    private fun onPlaybackTrack(track: AudioTrack, playing: Boolean) {
+        routeHandler.post {
+            if (serviceDestroyed) return@post
+            if (playing) {
+                playbackAudioTrack = track
+                watchPlaybackTrack(exoplayer.audioSessionId)
+                routeWatcher?.refresh()
+            } else if (playbackAudioTrack === track) {
+                playbackAudioTrack = null
+                routeWatcher?.watch(null)
+            }
+        }
     }
 
     private fun notifyEqualizerUpdated() {
@@ -1140,7 +1216,27 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean
             ): AudioSink {
+                val outputProvider = object : ForwardingAudioOutputProvider(
+                    AudioTrackAudioOutputProvider.Builder(context).build()
+                ) {
+                    override fun getAudioOutput(config: OutputConfig): AudioOutput {
+                        val output = super.getAudioOutput(config)
+                        val track = (output as? AudioTrackAudioOutput)?.audioTrack ?: return output
+                        return object : ForwardingAudioOutput(output) {
+                            override fun play() {
+                                super.play()
+                                onPlaybackTrack(track, playing = true)
+                            }
+
+                            override fun release() {
+                                onPlaybackTrack(track, playing = false)
+                                super.release()
+                            }
+                        }
+                    }
+                }
                 return DefaultAudioSink.Builder(context)
+                    .setAudioOutputProvider(outputProvider)
                     .setAudioProcessors(arrayOf(ReplayGainUtil.getAudioProcessor()))
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
@@ -1191,6 +1287,8 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
 
     inner class LocalBinder : Binder() {
         internal fun getEqualizerSync(): EqualizerSync = equalizerSync
+        internal fun getEqualizerOutputRoute(): OutputRoute? = outputRoute
+        internal fun refreshEqualizerOutputRoute() { routeWatcher?.refresh() }
 
         fun getPlayer(): ExoPlayer {
             return exoplayer

@@ -745,6 +745,14 @@
     <string name="equalizer_preset_save">Save preset</string>
     <string name="equalizer_preset_edit">Edit</string>
     <string name="equalizer_preset_manage">Edit preset %1$s</string>
+    <string name="equalizer_route_presets">Output presets</string>
+    <string name="equalizer_route_speaker">Built-in speaker or earpiece</string>
+    <string name="equalizer_route_wired">Wired headphones</string>
+    <string name="equalizer_route_bluetooth">Bluetooth (all devices)</string>
+    <string name="equalizer_route_usb">USB audio</string>
+    <string name="equalizer_route_remove">Remove binding</string>
+    <string name="equalizer_route_bluetooth_permission">Allow per-device Bluetooth presets</string>
+    <string name="equalizer_route_binding_summary">%1$s — %2$s</string>
     <string name="equalizer_preset_rename">Rename preset</string>
     <string name="equalizer_preset_delete">Delete preset</string>
     <string name="equalizer_preset_delete_confirm">Delete preset «%1$s»?</string>

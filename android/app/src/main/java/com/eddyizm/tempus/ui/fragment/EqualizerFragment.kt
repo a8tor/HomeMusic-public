@@ -1,5 +1,6 @@
 package com.eddyizm.tempus.ui.fragment
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -21,6 +22,7 @@ import android.widget.RadioButton
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.media3.common.util.UnstableApi
@@ -28,6 +30,7 @@ import com.eddyizm.tempus.R
 import com.eddyizm.tempus.equalizer.EqPreset
 import com.eddyizm.tempus.equalizer.EqualizerManager
 import com.eddyizm.tempus.equalizer.EqualizerSync
+import com.eddyizm.tempus.equalizer.OutputRoute
 import com.eddyizm.tempus.service.BaseMediaService
 import com.eddyizm.tempus.service.MediaService
 import com.eddyizm.tempus.ui.activity.MainActivity
@@ -39,11 +42,16 @@ import kotlin.math.roundToInt
 
 @UnstableApi
 class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
+    private var equalizerBinder: BaseMediaService.LocalBinder? = null
     private var equalizerSync: EqualizerSync? = null
+    private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) equalizerBinder?.refreshEqualizerOutputRoute()
+    }
     private var renderedPresets: List<EqPreset>? = null
     private val presetButtons = mutableMapOf<Long, RadioButton>()
     private lateinit var presetsContainer: LinearLayout
     private lateinit var savePresetButton: Button
+    private lateinit var routePresetsButton: Button
     private var serviceBound = false
     private var showUnavailable = false
     private lateinit var eqSwitch: Switch
@@ -62,12 +70,16 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
-            equalizerSync = (service as BaseMediaService.LocalBinder).getEqualizerSync()
+            val binder = service as BaseMediaService.LocalBinder
+            equalizerBinder = binder
+            equalizerSync = binder.getEqualizerSync()
+            binder.refreshEqualizerOutputRoute()
             showUnavailable = true
             refreshControls()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
+            equalizerBinder = null
             equalizerSync = null
             showUnavailable = true
             refreshControls()
@@ -92,6 +104,7 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         requireContext().unregisterReceiver(equalizerUpdatedReceiver)
         if (serviceBound) requireActivity().unbindService(connection)
         serviceBound = false
+        equalizerBinder = null
         equalizerSync = null
         (requireActivity() as MainActivity).setBottomSheetVisibility(true)
         super.onStop()
@@ -107,6 +120,8 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         resetButton = view.findViewById(R.id.equalizer_reset_button)
         presetsContainer = view.findViewById(R.id.eq_presets_container)
         savePresetButton = view.findViewById(R.id.equalizer_save_preset_button)
+        routePresetsButton = view.findViewById(R.id.equalizer_route_presets_button)
+        routePresetsButton.setOnClickListener { showRoutePresets() }
         savePresetButton.setOnClickListener {
             val sync = equalizerSync ?: return@setOnClickListener
             promptName(sync) { name -> sync.createPreset(name) }
@@ -163,6 +178,7 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
     private fun refreshPresets(sync: EqualizerSync?, available: Boolean) {
         val canManage = sync?.canManagePresets == true
         savePresetButton.visibility = if (canManage) View.VISIBLE else View.GONE
+        routePresetsButton.visibility = if (canManage && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) View.VISIBLE else View.GONE
         val presets = sync?.presets.orEmpty()
         if (renderedPresets != presets) {
             renderedPresets = presets
@@ -191,6 +207,59 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
             button.isEnabled = available
             button.isChecked = id == sync?.activePresetId
         }
+    }
+
+    private fun showRoutePresets() {
+        val sync = equalizerSync ?: return
+        val token = sync.sessionToken
+        val current = equalizerBinder?.getEqualizerOutputRoute()
+        val routes = linkedMapOf(
+            "speaker" to getString(R.string.equalizer_route_speaker),
+            "wired" to getString(R.string.equalizer_route_wired),
+            "bluetooth" to getString(R.string.equalizer_route_bluetooth),
+            "usb" to getString(R.string.equalizer_route_usb)
+        )
+        val canReadAddress = OutputRoute.canReadBluetoothAddress(requireContext())
+        sync.routePresets.values.forEach {
+            if (it.routeKey !in routes && (canReadAddress || !it.routeKey.startsWith("bluetooth:"))) {
+                routes[it.routeKey] = it.routeLabel ?: it.routeKey
+            }
+        }
+        if (current?.deviceKey != null && canReadAddress) routes[current.routeKey] = current.label ?: current.routeKey
+        val keys = routes.keys.toList()
+        val labels = routes.map { (key, label) ->
+            val binding = sync.routePresets[key]
+            val presetName = binding?.let { sync.presets.firstOrNull { preset -> preset.id == it.presetId }?.name ?: it.presetName }
+            if (presetName != null) getString(R.string.equalizer_route_binding_summary, label, presetName) else label
+        }.toMutableList()
+        if (!canReadAddress) labels += getString(R.string.equalizer_route_bluetooth_permission)
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.equalizer_route_presets)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setItems(labels.toTypedArray()) { _, index ->
+                if (equalizerSync !== sync || !sync.isCurrentSession(token)) return@setItems
+                if (index == keys.size) bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                else {
+                    val key = keys[index]
+                    editRoutePreset(sync, key, routes.getValue(key), current?.takeIf { it.routeKey == key && it.deviceKey != null }?.label)
+                }
+            }.show()
+    }
+
+    private fun editRoutePreset(sync: EqualizerSync, key: String, title: String, label: String?) {
+        val token = sync.sessionToken
+        val presets = sync.presets
+        val current = sync.routePresets[key]
+        val options = listOf(getString(R.string.equalizer_route_remove)) + presets.map { it.name }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(title)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setItems(options.toTypedArray()) { _, index ->
+                if (equalizerSync !== sync || !sync.isCurrentSession(token)) return@setItems
+                if (index == 0) {
+                    if (current != null) sync.deleteRoutePreset(key)
+                } else sync.setRoutePreset(key, presets[index - 1].id, label ?: current?.routeLabel)
+            }.show()
     }
 
     private fun managePreset(preset: EqPreset) {

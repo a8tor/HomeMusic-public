@@ -56,6 +56,9 @@
 -keep class com.eddyizm.tempus.equalizer.EqPreset { *; }
 -keep class com.eddyizm.tempus.equalizer.EqSettings { *; }
 -keep class com.eddyizm.tempus.equalizer.EqPresetUpdate { *; }
+-keep class com.eddyizm.tempus.equalizer.EqRoutePreset { *; }
+-keep class com.eddyizm.tempus.equalizer.EqRoutePresetList { *; }
+-keep class com.eddyizm.tempus.equalizer.EqRoutePresetUpdate { *; }
 -keep class com.eddyizm.tempus.equalizer.EqualizerSync$Cache { *; }
 -keep interface com.eddyizm.tempus.equalizer.EqualizerApi { *; }
 

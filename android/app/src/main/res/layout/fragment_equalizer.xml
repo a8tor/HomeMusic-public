@@ -79,6 +79,14 @@
                     android:text="@string/equalizer_preset_save"
                     android:visibility="gone" />
 
+                <Button
+                    android:id="@+id/equalizer_route_presets_button"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center_horizontal"
+                    android:text="@string/equalizer_route_presets"
+                    android:visibility="gone" />
+
                 <LinearLayout
                     android:id="@+id/eq_presets_container"
                     android:layout_width="match_parent"

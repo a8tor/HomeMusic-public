@@ -52,6 +52,21 @@ internal class EqualizerRepository {
         Unit
     }
 
+    fun loadRoutePresets(account: String) = session(account) { api ->
+        api.routePresets().body().validated()
+    }
+
+    fun putRoutePreset(account: String, routeKey: String, update: EqRoutePresetUpdate) = session(account) { api ->
+        api.putRoutePreset(routeKey, update).body().validated().also {
+            require(it.routeKey == routeKey && it.presetId == update.presetId)
+        }
+    }
+
+    fun deleteRoutePreset(account: String, routeKey: String) = session(account) { api ->
+        api.deleteRoutePreset(routeKey).checkedBody()
+        Unit
+    }
+
     private fun <T> session(account: String, operation: (EqualizerApi) -> T): T =
         HubClient.withAccountTransport(account) { base, transport ->
             val api = Retrofit.Builder().baseUrl(base).callFactory(transport)

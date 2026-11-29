@@ -759,6 +759,14 @@
     <string name="equalizer_preset_save">Сохранить пресет</string>
     <string name="equalizer_preset_edit">Изменить</string>
     <string name="equalizer_preset_manage">Изменить пресет «%1$s»</string>
+    <string name="equalizer_route_presets">Пресеты для аудиовыходов</string>
+    <string name="equalizer_route_speaker">Динамик или разговорный динамик</string>
+    <string name="equalizer_route_wired">Проводные наушники</string>
+    <string name="equalizer_route_bluetooth">Bluetooth (все устройства)</string>
+    <string name="equalizer_route_usb">USB-аудио</string>
+    <string name="equalizer_route_remove">Снять привязку</string>
+    <string name="equalizer_route_bluetooth_permission">Разрешить пресеты для отдельных Bluetooth-устройств</string>
+    <string name="equalizer_route_binding_summary">%1$s — %2$s</string>
     <string name="equalizer_preset_rename">Переименовать пресет</string>
     <string name="equalizer_preset_delete">Удалить пресет</string>
     <string name="equalizer_preset_delete_confirm">Удалить пресет «%1$s»?</string>

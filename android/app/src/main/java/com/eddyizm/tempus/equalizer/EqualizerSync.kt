@@ -21,10 +21,16 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         @SerializedName("settings") val settings: EqSettings
     )
 
+    private class RouteMutation(val value: EqRoutePreset?)
+
     private val main = Handler(Looper.getMainLooper())
     private val repository = EqualizerRepository()
     private var account: String? = null
     private var cache: Cache? = null
+    private var confirmedRoutes = emptyMap<String, EqRoutePreset>()
+    private val pendingRoutes = mutableMapOf<String, RouteMutation>()
+    var routePresets: Map<String, EqRoutePreset> = emptyMap()
+        private set
     private var active = false
     private var generation = 0L
     private var curveRevision = 0L
@@ -69,6 +75,9 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         pendingBands = null
         account = current
         generation++
+        pendingRoutes.clear()
+        confirmedRoutes = current?.let(::readRouteCache).orEmpty()
+        routePresets = confirmedRoutes
         cache = current?.let { key ->
             readCache(key) ?: Cache(emptyList(), EqSettings(Preferences.isEqualizerEnabled(),
                 EqualizerManager.BAND_FREQUENCIES_HZ.map { EqBand(it, 0f) }, null))
@@ -84,6 +93,63 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
             manager.useSettings(merged)
             store(Cache(presets, merged))
         }
+        request("load route presets", repository::loadRoutePresets) {
+            confirmedRoutes = it
+            storeRoutes()
+        }
+    }
+
+    private fun readRouteCache(key: String): Map<String, EqRoutePreset> = runCatching {
+        val json = App.getInstance().preferences.getString("$ROUTE_CACHE_KEY_PREFIX$key", null)
+            ?: return@runCatching emptyMap()
+        requireNotNull(HubClient.gson.fromJson(json, EqRoutePresetList::class.java)).validated()
+    }.onFailure { Log.w(TAG, "Cannot read EQ route cache", it) }.getOrDefault(emptyMap())
+
+    fun setRoutePreset(routeKey: String, presetId: Long, routeLabel: String?) {
+        if (!isCurrentSession(generation) || !ROUTE_KEY.matches(routeKey) || presetId <= 0) return
+        val preset = presets.firstOrNull { it.id == presetId } ?: return
+        val key = normalizeRouteKey(routeKey)
+        val label = routeLabel?.take(128)?.takeIf { it.isNotBlank() }
+        val optimistic = EqRoutePreset(key, label, presetId, preset.name)
+        mutateRoute(key, optimistic) { repository.putRoutePreset(it, key, EqRoutePresetUpdate(presetId, label)) }
+    }
+
+    fun deleteRoutePreset(routeKey: String) {
+        if (!isCurrentSession(generation) || !ROUTE_KEY.matches(routeKey)) return
+        val key = normalizeRouteKey(routeKey)
+        mutateRoute(key, null) {
+            repository.deleteRoutePreset(it, key)
+            null
+        }
+    }
+
+    private fun mutateRoute(key: String, optimistic: EqRoutePreset?, call: (String) -> EqRoutePreset?) {
+        val mutation = RouteMutation(optimistic)
+        pendingRoutes[key] = mutation
+        storeRoutes()
+        request("update route preset", { account ->
+            runCatching { call(account) }.onFailure { Log.w(TAG, "EQ route mutation failed", it) }
+        }) { result ->
+            result.onSuccess { remote ->
+                confirmedRoutes = if (remote == null) confirmedRoutes - key else confirmedRoutes + (key to remote)
+            }
+            if (pendingRoutes[key] === mutation) pendingRoutes.remove(key)
+            storeRoutes()
+        }
+    }
+
+    private fun storeRoutes() {
+        val key = account ?: return
+        if (key != CatalogFavorites.currentAccount()) return
+        routePresets = confirmedRoutes.toMutableMap().apply {
+            for ((route, mutation) in pendingRoutes) {
+                val value = mutation.value
+                if (value == null) remove(route) else put(route, value)
+            }
+        }
+        App.getInstance().preferences.edit().putString("$ROUTE_CACHE_KEY_PREFIX$key",
+            HubClient.gson.toJson(EqRoutePresetList(routePresets.values.toList()))).apply()
+        onChanged()
     }
 
     private fun readCache(key: String): Cache? = runCatching {
@@ -218,6 +284,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         const val TAG = "EqualizerSync"
         // The unversioned 1.0.6 cache may contain obfuscated field names; never read it.
         const val CACHE_KEY_PREFIX = "equalizer_hub_cache_v1:"
+        const val ROUTE_CACHE_KEY_PREFIX = "equalizer_route_cache_v1:"
         val ACCOUNT_KEYS = setOf("server", "user", "password", "homemusic_selected_music_server",
             HubConfig.PREF_HUB_URL, HubConfig.PREF_HUB_LOCAL_URL)
         // Process-scoped: a write from a closing service precedes the next service's load.

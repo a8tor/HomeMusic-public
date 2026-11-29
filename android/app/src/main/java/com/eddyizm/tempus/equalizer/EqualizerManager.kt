@@ -12,12 +12,13 @@ class EqualizerManager {
     }
 
     private var syncedSettings: EqSettings? = null
+    private var routeBands: List<EqBand>? = null
     val isAvailable: Boolean get() = backend?.isAvailable == true
     val isEnabled: Boolean get() = syncedSettings?.enabled ?: Preferences.isEqualizerEnabled()
     val bandFrequencies: List<Int> get() = BAND_FREQUENCIES_HZ
 
     fun attach(audioSessionId: Int): Boolean =
-        backend?.attach(audioSessionId, bandFrequencies, getBandGains(), isEnabled) == true
+        backend?.attach(audioSessionId, bandFrequencies, effectiveGains(), isEnabled) == true
 
     fun release() {
         backend?.release()
@@ -28,8 +29,26 @@ class EqualizerManager {
 
     internal fun useSettings(settings: EqSettings?) {
         syncedSettings = settings
+        applyEffectiveSettings()
+    }
+
+    internal fun applyOutputRoute(route: OutputRoute?, bindings: Map<String, EqRoutePreset>, presets: List<EqPreset>) {
+        val preset = route?.let {
+            sequenceOf(it.routeKey, it.category).distinct().firstNotNullOfOrNull { key ->
+                bindings[key]?.let { binding -> presets.firstOrNull { preset -> preset.id == binding.presetId } }
+            }
+        }
+        val bands = preset?.bands
+        if (routeBands == bands) return
+        routeBands = bands
+        applyEffectiveSettings()
+    }
+
+    private fun effectiveGains(): List<Float> = routeBands?.map { it.gainDb } ?: getBandGains()
+
+    private fun applyEffectiveSettings() {
         if (!isAvailable) return
-        bandFrequencies.zip(getBandGains()).forEach { (frequency, gain) ->
+        bandFrequencies.zip(effectiveGains()).forEach { (frequency, gain) ->
             if (backend?.setBandGain(frequency, gain) != true) return
         }
         backend?.setEnabled(isEnabled)
@@ -41,7 +60,7 @@ class EqualizerManager {
         val index = bandFrequencies.indexOf(freqHz)
         if (index < 0 || !gainDb.isFinite()) return false
         val gain = (gainDb.coerceIn(BAND_GAIN_RANGE_DB) * 100).roundToInt() / 100f
-        if (backend?.setBandGain(freqHz, gain) != true) return false
+        if (!isAvailable || (routeBands == null && backend?.setBandGain(freqHz, gain) != true)) return false
         val gains = getBandGains().toMutableList()
         gains[index] = gain
         saveBandGains(gains)
@@ -49,7 +68,8 @@ class EqualizerManager {
     }
 
     fun resetBandGains(): Boolean {
-        for (frequency in bandFrequencies) {
+        if (!isAvailable) return false
+        if (routeBands == null) for (frequency in bandFrequencies) {
             if (backend?.setBandGain(frequency, 0f) != true) return false
         }
         saveBandGains(List(bandFrequencies.size) { 0f })
