@@ -152,7 +152,7 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
             sync?.setEnabled(checked)
             refreshControls()
         }
-        resetButton.isEnabled = available && enabled
+        resetButton.isEnabled = available
         bandSeekBars.forEachIndexed { index, slider ->
             slider.isEnabled = available && enabled
             slider.progress = toProgress(gains[index])

@@ -79,7 +79,7 @@ export function Equalizer({ onClose }: { onClose: () => void }) {
             <span className={cx('absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all', settings.enabled ? 'left-[18px]' : 'left-0.5')} />
           </span>
         </button>
-        <Button small disabled={!settings.enabled} onClick={resetBands}>Сбросить</Button>
+        <Button small onClick={resetBands}>Сбросить</Button>
         {!naming && (
           <Button small icon="plus" disabled={busy} onClick={() => { setNaming(true); setError(undefined); }}>Сохранить пресет</Button>
         )}
