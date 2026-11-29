@@ -5,5 +5,8 @@
 android/** text=auto eol=lf
 android/gradlew.bat text eol=crlf
 
+# Release APKs are generated binaries, not source code.
+*.apk binary linguist-generated=true
+
 # Append-only agent journal: parallel branches add entries at the end without rebase conflicts
 OPTIMIZE-TODO.md merge=union

@@ -150,20 +150,50 @@ The standard command publishes a full APK; to generate verified bsdiff patches f
 in the same output directory, use PowerShell 7 and pass `-DeltaClasspathFile` pointing to the file
 produced by `:app:writeHomeMusicDeltaClasspath` with `-PhmDeltaClasspathFile=<absolute path>`.
 
-Deploy the updated Hub before switching the manifest. On the VPS, create `${MUSIC_ROOT}/.apk/artifacts`
-(default `/srv/homemusic/.apk/artifacts`). Upload the versioned APK and files in `artifacts/` first,
-keeping their names and ensuring the Hub can read them. Do not remove old artifacts while downloads
-may be in flight. Upload `latest.json` as `.apk/latest.json.new` and then rename it in place:
+### Publish the full APK via Git
+
+After building and staging the release as above, run this from the repository root:
+
+```powershell
+powershell.exe -NoProfile -File .\scripts\publish-apk-to-repo.ps1
+```
+
+The script checks the APK against the staging manifest and keeps only the new APK and a minimal
+`latest.json` in `apk/`. SHA-addressed artifacts and patches stay in `dist/apk/` and are not served
+by this deployment. Use `-WhatIf` to validate without writing, or `-ApkPath` to select a staged APK
+with a matching manifest next to it.
+
+Commit and push the new release (including the removal of the old APK):
 
 ```bash
-mv /srv/homemusic/.apk/latest.json.new /srv/homemusic/.apk/latest.json
+git add -- apk && git commit -m "Release Android <version>" && git push
+```
+
+On an existing VPS, after pulling the change that first introduces the mount (and setting
+`PUBLIC_HUB_URL` if needed), recreate Hub once with
+`docker compose -f docker-compose.prod.yml up -d --no-deps --no-build hub`. Compose resolves `./apk`
+relative to `docker-compose.prod.yml`, so it mounts `/srv/homemusic-app/apk` at `/music/.apk` read-only,
+shadowing `${MUSIC_ROOT}/.apk`. The old files are not deleted, but Hub no longer sees them.
+
+For subsequent APK-only releases, pull and verify, without restarting Hub or rebuilding its image:
+
+```bash
+cd /srv/homemusic-app
+git pull
 curl -fsS https://hub.example.com/app/latest.json
 curl -fsS -D - -o /dev/null https://hub.example.com/app/latest.apk
 ```
 
-No Hub restart is needed for subsequent APK-only releases. Android can update an existing installation
-only if the APK uses the same application ID and signing key. This repository's self-host APK uses
-`app.homemusic.selfhost`; an installation of `app.homemusic` is a different app.
+Set `PUBLIC_HUB_URL=https://hub.example.com` in the server's `.env` to make copied or shared
+invitations include an absolute download URL. Without it, the invitation contains only
+`/app/latest.apk`, which is not a standalone link outside the Hub. The Android download in the
+web UI already uses the current Hub's origin and does not need this setting. If you change
+`.env` later, recreate Hub to apply the new environment.
+
+Android offers an update only for a higher `versionCode` and can install it over an existing
+installation only if the application ID and signing key match. This repository's self-host APK
+uses `app.homemusic.selfhost`; `app.homemusic` is a different app. Deleting the previous APK
+from `apk/` does not remove its bytes from Git history.
 
 ## Updates and backups
 

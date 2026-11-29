@@ -94,6 +94,8 @@ services:
     volumes:
       - hub-data:/data
       - ${MUSIC_ROOT}:/music
+      # Serve Git releases directly: this read-only mount shadows ${MUSIC_ROOT}/.apk.
+      - ./apk:/music/.apk:ro
       # The admin panel updates the editable retention settings in this file.
       - ./config.yaml:/config/config.yaml
       - soulseek-downloads:/soulseek-downloads
