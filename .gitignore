@@ -11,6 +11,8 @@ gateway/tunnel/known_hosts
 __pycache__/
 *.py[cod]
 .venv/
+/.venv-test/
+/venv_check/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
