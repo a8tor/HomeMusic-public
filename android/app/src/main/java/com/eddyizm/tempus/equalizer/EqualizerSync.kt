@@ -70,10 +70,8 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         account = current
         generation++
         cache = current?.let { key ->
-            runCatching { Preferences.getEqualizerCache(key)?.let { HubClient.gson.fromJson(it, Cache::class.java) } }
-                .onFailure { Log.w(TAG, "Cannot read EQ cache", it) }.getOrNull()
-                ?: Cache(emptyList(), EqSettings(Preferences.isEqualizerEnabled(),
-                    EqualizerManager.BAND_FREQUENCIES_HZ.zip(EqualizerManager.readBandGains(), ::EqBand), null))
+            readCache(key) ?: Cache(emptyList(), EqSettings(Preferences.isEqualizerEnabled(),
+                EqualizerManager.BAND_FREQUENCIES_HZ.map { EqBand(it, 0f) }, null))
         }
         manager.useSettings(cache?.settings)
         onChanged()
@@ -85,6 +83,32 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
             val merged = loaded.copy(enabled = if (enabledRevision == enabledAtLoad) settings.enabled else local.enabled)
             manager.useSettings(merged)
             store(Cache(presets, merged))
+        }
+    }
+
+    private fun readCache(key: String): Cache? = runCatching {
+        val json = App.getInstance().preferences.getString("$CACHE_KEY_PREFIX$key", null)
+            ?: return@runCatching null
+        val cached = requireNotNull(HubClient.gson.fromJson(json, Cache::class.java))
+        val settings = requireNotNull(cached.settings)
+        validateCachedBands(settings.bands)
+        val presets: List<*> = requireNotNull(cached.presets)
+        for (entry in presets) {
+            require(entry is EqPreset)
+            requireNotNull(entry.name)
+            requireNotNull(entry.createdAt)
+            requireNotNull(entry.updatedAt)
+            validateCachedBands(entry.bands)
+        }
+        cached
+    }.onFailure { Log.w(TAG, "Cannot read EQ cache", it) }.getOrNull()
+
+    private fun validateCachedBands(bands: List<*>?) {
+        val frequencies = EqualizerManager.BAND_FREQUENCIES_HZ
+        require(bands != null && bands.size == frequencies.size)
+        bands.forEachIndexed { index, band ->
+            require(band is EqBand && band.freqHz == frequencies[index] &&
+                band.gainDb in EqualizerManager.BAND_GAIN_RANGE_DB)
         }
     }
 
@@ -170,7 +194,8 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         val key = account ?: return
         if (key != CatalogFavorites.currentAccount()) return
         cache = value
-        Preferences.setEqualizerCache(key, HubClient.gson.toJson(value))
+        App.getInstance().preferences.edit()
+            .putString("$CACHE_KEY_PREFIX$key", HubClient.gson.toJson(value)).apply()
         if (notify) onChanged()
     }
 
@@ -191,6 +216,8 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
 
     private companion object {
         const val TAG = "EqualizerSync"
+        // The unversioned 1.0.6 cache may contain obfuscated field names; never read it.
+        const val CACHE_KEY_PREFIX = "equalizer_hub_cache_v1:"
         val ACCOUNT_KEYS = setOf("server", "user", "password", "homemusic_selected_music_server",
             HubConfig.PREF_HUB_URL, HubConfig.PREF_HUB_LOCAL_URL)
         // Process-scoped: a write from a closing service precedes the next service's load.

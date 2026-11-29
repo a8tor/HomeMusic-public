@@ -50,6 +50,15 @@
 }
 -keep class com.eddyizm.tempus.homemusic.HubAuthOptions { *; }
 -keep class com.eddyizm.tempus.homemusic.HubGoogleLogin { *; }
+# HomeMusic: Equalizer cache and Hub API use Gson and Retrofit reflection.
+-keepattributes Signature, RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations, AnnotationDefault
+-keep class com.eddyizm.tempus.equalizer.EqBand { *; }
+-keep class com.eddyizm.tempus.equalizer.EqPreset { *; }
+-keep class com.eddyizm.tempus.equalizer.EqSettings { *; }
+-keep class com.eddyizm.tempus.equalizer.EqPresetUpdate { *; }
+-keep class com.eddyizm.tempus.equalizer.EqualizerSync$Cache { *; }
+-keep interface com.eddyizm.tempus.equalizer.EqualizerApi { *; }
+
 # Sign-in with Google: Credential Manager finds its Play services provider by reflection
 -if class androidx.credentials.CredentialManager
 -keep class androidx.credentials.playservices.** { *; }
