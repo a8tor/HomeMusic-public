@@ -320,6 +320,7 @@
     <string name="player_queue_save_queue_success">Очередь сохранена</string>
     <string name="player_queue_save_to_playlist">Сохранить в плейлист</string>
     <string name="player_queue_load_queue">Загрузить очередь</string>
+    <string name="player_lyrics_title">Текст песни</string>
     <string name="player_lyrics_download_content_description">Скачать текст для офлайна</string>
     <string name="player_lyrics_downloaded_content_description">Текст скачан</string>
     <string name="player_lyrics_download_success">Текст сохранён для офлайна.</string>

@@ -85,6 +85,13 @@
         android:paddingBottom="12dp">
 
         <TextView
+            android:id="@+id/open_lyrics_text_view"
+            style="@style/HomeMusicSheetAction"
+            android:drawableStart="@drawable/ic_lyrics"
+            android:text="@string/player_lyrics_title"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/homemusic_wave_artist_text_view"
             style="@style/HomeMusicSheetAction"
             android:drawableStart="@drawable/ic_homemusic_wave"

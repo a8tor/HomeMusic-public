@@ -41,6 +41,7 @@ import androidx.media3.common.util.RepeatModeUtil;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.session.MediaBrowser;
 import androidx.media3.session.SessionToken;
+import androidx.navigation.NavOptions;
 import androidx.navigation.fragment.NavHostFragment;
 import androidx.transition.ChangeBounds;
 import androidx.transition.Slide;
@@ -102,7 +103,6 @@ public class PlayerControllerFragment extends Fragment {
     private TextView playerMediaBitrate;
     private ConstraintLayout playerQuickActionView;
     private ImageButton playerOpenQueueButton;
-    private ImageButton playerOpenLyricsButton;
     private ImageButton playerTrackInfo;
     private LinearLayout ratingContainer;
     private LinearLayout sleepTimerContainer;
@@ -226,7 +226,6 @@ public class PlayerControllerFragment extends Fragment {
         playerMediaBitrate = bind.getRoot().findViewById(R.id.player_media_bitrate);
         playerQuickActionView = bind.getRoot().findViewById(R.id.player_quick_action_view);
         playerOpenQueueButton = bind.getRoot().findViewById(R.id.player_open_queue_button);
-        playerOpenLyricsButton = bind.getRoot().findViewById(R.id.player_open_lyrics_button);
         playerTrackInfo = bind.getRoot().findViewById(R.id.player_info_track);
         songRatingBar = bind.getRoot().findViewById(R.id.song_rating_bar);
         ratingContainer = bind.getRoot().findViewById(R.id.rating_container);
@@ -246,7 +245,6 @@ public class PlayerControllerFragment extends Fragment {
     }
 
     private void initOverflowButton() {
-        // Not available on sw600dp
         if (playerOverflowButton != null) {
             playerOverflowButton.setOnClickListener(v -> openSongSheet());
         }
@@ -272,13 +270,11 @@ public class PlayerControllerFragment extends Fragment {
                 playerBottomSheetFragment.goToQueuePage();
             }
         });
-        playerOpenLyricsButton.setOnClickListener(view -> {
-            int currentItem = playerMediaCoverViewPager.getCurrentItem();
-            if (currentItem == 0) {
-                playerMediaCoverViewPager.setCurrentItem(1, true);
-            } else if (currentItem == 1) {
-                playerMediaCoverViewPager.setCurrentItem(0, true);
-            }
+        View playerOpenEqualizerButton = bind.getRoot().findViewById(R.id.player_open_lyrics_button);
+        playerOpenEqualizerButton.setOnClickListener(view -> {
+            NavOptions options = new NavOptions.Builder().setLaunchSingleTop(true).build();
+            activity.navController.navigate(R.id.equalizerFragment, null, options);
+            activity.collapseBottomSheetDelayed();
         });
     }
 
@@ -843,7 +839,6 @@ public class PlayerControllerFragment extends Fragment {
                     if (playerBottomSheetFragment != null) {
                         playerBottomSheetFragment.setPlayerControllerVerticalPagerDraggableState(true);
                     }
-                    updateLyricsButtonTint(false);
                 } else if (position == 1) {
                     activity.setBottomSheetDraggableState(true);
                     playerMediaCoverViewPager.setUserInputEnabled(true);
@@ -851,20 +846,9 @@ public class PlayerControllerFragment extends Fragment {
                     if (playerBottomSheetFragment != null) {
                         playerBottomSheetFragment.setPlayerControllerVerticalPagerDraggableState(false);
                     }
-                    updateLyricsButtonTint(true);
                 }
             }
         });
-    }
-
-    private void updateLyricsButtonTint(boolean isLyricsActive) {
-        if (playerOpenLyricsButton == null)
-            return;
-        int colorAttr = isLyricsActive
-                ? com.google.android.material.R.attr.colorPrimary
-                : com.google.android.material.R.attr.colorOnSurface;
-        int color = com.google.android.material.color.MaterialColors.getColor(playerOpenLyricsButton, colorAttr);
-        ImageViewCompat.setImageTintList(playerOpenLyricsButton, ColorStateList.valueOf(color));
     }
 
     private void initMediaListenable() {

@@ -34,6 +34,7 @@ import com.eddyizm.tempus.subsonic.models.Child;
 import com.eddyizm.tempus.ui.activity.MainActivity;
 import com.eddyizm.tempus.ui.dialog.PlaylistChooserDialog;
 import com.eddyizm.tempus.ui.dialog.RatingDialog;
+import com.eddyizm.tempus.ui.fragment.PlayerBottomSheetFragment;
 import com.eddyizm.tempus.util.AssetLinkUtil;
 import com.eddyizm.tempus.util.Constants;
 import com.eddyizm.tempus.util.DownloadUtil;
@@ -197,6 +198,19 @@ public class SongBottomSheetDialog extends BottomSheetDialogFragment implements 
                 }
             });
         });
+
+        if (fromPlayer) {
+            View lyrics = view.findViewById(R.id.open_lyrics_text_view);
+            lyrics.setVisibility(View.VISIBLE);
+            lyrics.setOnClickListener(v -> {
+                PlayerBottomSheetFragment player = (PlayerBottomSheetFragment) requireActivity()
+                        .getSupportFragmentManager().findFragmentByTag("PlayerBottomSheet");
+                dismissBottomSheet();
+                if (player != null) {
+                    player.goToLyricsPage();
+                }
+            });
+        }
 
         TextView playNext = view.findViewById(R.id.play_next_text_view);
         playNext.setOnClickListener(v -> {
