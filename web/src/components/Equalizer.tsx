@@ -4,7 +4,7 @@ import { equalizerApi } from '../api/equalizer';
 import type { EqPreset } from '../api/types';
 import {
   EQ_MAX_GAIN, EQ_MIN_GAIN, applyPreset, getCurrentBands, getEqSettings, refreshEqSettings,
-  removeEqPreset, setBandGain, setEnabled, subscribeEqSettings,
+  removeEqPreset, resetBands, setBandGain, setEnabled, subscribeEqSettings,
 } from '../lib/equalizer';
 import { useAsync } from '../lib/hooks';
 import { useSession } from '../lib/session';
@@ -65,19 +65,25 @@ export function Equalizer({ onClose }: { onClose: () => void }) {
 
   return (
     <Sheet open onClose={onClose} title="Эквалайзер">
-      <button
-        type="button"
-        role="switch"
-        aria-checked={settings.enabled}
-        aria-label="Включить эквалайзер"
-        onClick={() => setEnabled(!settings.enabled)}
-        className="flex min-h-11 w-full items-center justify-between gap-3 rounded-lg bg-raised px-3 text-sm hover:bg-hover"
-      >
-        {settings.enabled ? 'Включён' : 'Выключен'}
-        <span aria-hidden="true" className={cx('relative h-6 w-10 rounded-full transition-colors', settings.enabled ? 'bg-accent' : 'bg-line')}>
-          <span className={cx('absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all', settings.enabled ? 'left-[18px]' : 'left-0.5')} />
-        </span>
-      </button>
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={settings.enabled}
+          aria-label="Включить эквалайзер"
+          onClick={() => setEnabled(!settings.enabled)}
+          className="flex min-h-11 flex-auto items-center justify-between gap-3 rounded-lg bg-raised px-3 text-sm hover:bg-hover"
+        >
+          {settings.enabled ? 'Включён' : 'Выключен'}
+          <span aria-hidden="true" className={cx('relative h-6 w-10 rounded-full transition-colors', settings.enabled ? 'bg-accent' : 'bg-line')}>
+            <span className={cx('absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all', settings.enabled ? 'left-[18px]' : 'left-0.5')} />
+          </span>
+        </button>
+        <Button small disabled={!settings.enabled} onClick={resetBands}>Сбросить</Button>
+        {!naming && (
+          <Button small icon="plus" disabled={busy} onClick={() => { setNaming(true); setError(undefined); }}>Сохранить пресет</Button>
+        )}
+      </div>
 
       <fieldset className="mt-4 min-w-0">
         <legend className="text-sm font-semibold">Усиление, дБ</legend>
@@ -136,7 +142,7 @@ export function Equalizer({ onClose }: { onClose: () => void }) {
             })}
           </ul>
         )}
-        {naming ? (
+        {naming && (
           <form className="space-y-2" onSubmit={(event) => void save(event)}>
             <Field label="Название пресета">
               <input className="input" value={name} required maxLength={128} autoFocus
@@ -147,8 +153,6 @@ export function Equalizer({ onClose }: { onClose: () => void }) {
               <Button small type="submit" variant="primary" busy={saving} disabled={busy || presets.loading || !name.trim()}>Сохранить</Button>
             </div>
           </form>
-        ) : (
-          <Button small icon="plus" disabled={busy} onClick={() => { setNaming(true); setError(undefined); }}>Сохранить пресет</Button>
         )}
         {error && <p role="alert" className="text-sm text-danger">{error}</p>}
       </section>

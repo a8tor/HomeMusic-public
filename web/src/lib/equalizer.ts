@@ -6,9 +6,10 @@ export const EQ_FREQUENCIES = [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000
 export const EQ_MIN_GAIN = -15;
 export const EQ_MAX_GAIN = 15;
 
+const flatBands = (): EqBand[] => EQ_FREQUENCIES.map((freq_hz) => ({ freq_hz, gain_db: 0 }));
 const flatSettings = (): EqSettings => ({
   enabled: false,
-  bands: EQ_FREQUENCIES.map((freq_hz) => ({ freq_hz, gain_db: 0 })),
+  bands: flatBands(),
   active_preset_id: null,
 });
 let settings = flatSettings();
@@ -37,6 +38,11 @@ function checkedBands(bands: readonly EqBand[]): EqBand[] {
 
 export function applyBands(bands: readonly EqBand[]) {
   publish({ ...settings, bands: checkedBands(bands), active_preset_id: null });
+}
+
+export function resetBands() {
+  applyBands(flatBands());
+  saveSettings();
 }
 
 export function setBandGain(freq: number, gain: number) {
