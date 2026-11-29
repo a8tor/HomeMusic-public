@@ -136,38 +136,34 @@ docker compose -f docker-compose.prod.yml exec embedder python -c "import urllib
 
 ## Android APK releases
 
-Build first from the `android` directory on Windows with `gradlew.bat :app:releaseHomemusicRelease`.
-From the repository root, publish the already-built APK before another Gradle build removes it:
+From the `android` directory on Windows, with release signing configured and Git's push destination set up, run:
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\release-android.ps1 -Notes 'Release notes'
+.\gradlew.bat :app:releaseHomemusicRelease
 ```
 
-The script selects the highest version from the APK filenames and reads the signed APK's actual
-version with SDK Build Tools (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, or the default Windows SDK path).
-It saves the versioned APK, SHA-addressed artifacts, and `latest.json` under `dist/apk/`.
-The standard command publishes a full APK; to generate verified bsdiff patches from older APKs
-in the same output directory, use PowerShell 7 and pass `-DeltaClasspathFile` pointing to the file
-produced by `:app:writeHomeMusicDeltaClasspath` with `-PhmDeltaClasspathFile=<absolute path>`.
+The task reserves a version and builds the signed APK. After a successful build, the publication
+script copies that exact APK to `apk/`, writes `apk/latest.json` with the version, size and SHA-256,
+removes the previous APK, commits only `apk/` as `release: APK <version> (<versionCode>)`, and runs
+`git push`. On Linux, run `./gradlew :app:releaseHomemusicRelease` with PowerShell 7 (`pwsh`) on PATH.
 
-### Publish the full APK via Git
+To build without changing `apk/` or running Git publication, add `-PskipApkPublish`. The build still
+reserves the next version. Without signing configured, the build also skips publication. If Git or
+`.git` is unavailable, the script updates `apk/` but skips the commit and push with a warning.
 
-After building and staging the release as above, run this from the repository root:
+If the push fails, the APK and manifest stay in `apk/` and the release commit stays local. The build
+reports Git's error and a retry command. Fix the remote, credentials, or branch divergence as needed,
+then run `git push` from the repository root; do not rebuild just to retry. The task does not pull,
+rebase, or force-push. If `apk/` has no changes to commit, the script skips both commit and push.
 
-```powershell
-powershell.exe -NoProfile -File .\scripts\publish-apk-to-repo.ps1
-```
-
-The script checks the APK against the staging manifest and keeps only the new APK and a minimal
-`latest.json` in `apk/`. SHA-addressed artifacts and patches stay in `dist/apk/` and are not served
-by this deployment. Use `-WhatIf` to validate without writing, or `-ApkPath` to select a staged APK
-with a matching manifest next to it.
-
-Commit and push the new release (including the removal of the old APK):
-
-```bash
-git add -- apk && git commit -m "Release Android <version>" && git push
-```
+For optional release notes or delta artifacts, build with `-PskipApkPublish`, then run
+[`release-android.ps1`](../scripts/release-android.ps1) with `-Notes` from the repository root. It stages
+verified artifacts in `dist/apk/`; delta generation requires PowerShell 7 and `-DeltaClasspathFile`
+from `:app:writeHomeMusicDeltaClasspath` with `-PhmDeltaClasspathFile=<absolute path>`. Only the full
+APK and its manifest are served by this deployment. To publish the staged full APK, run
+[`publish-apk-to-repo.ps1`](../scripts/publish-apk-to-repo.ps1); it also commits and pushes by default.
+Use `-ApkPath` to select a staged APK with a matching manifest, `-SkipPush` to update files only, or
+`-WhatIf` to validate without writing.
 
 On an existing VPS, after pulling the change that first introduces the mount (and setting
 `PUBLIC_HUB_URL` if needed), recreate Hub once with

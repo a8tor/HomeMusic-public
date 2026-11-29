@@ -304,11 +304,37 @@ tasks.configureEach { task ->
     if (task.name == "testHomemusicDebugUnitTest") task.finalizedBy("recordHomeMusicTestsPassed")
 }
 
+// A finalizer is also scheduled after failure, so pass it the APK only at the
+// successful end of the wrapper task. Separate Gradle invocations share no state.
+def builtHomeMusicRelease = [:]
+def publishHomeMusicApk = tasks.register('publishHomeMusicApk') {
+    group = 'release'
+    description = 'Copies the APK produced by releaseHomemusicRelease and publishes apk/ via Git.'
+    onlyIf('releaseHomemusicRelease produced a signed APK and publication is enabled') {
+        !builtHomeMusicRelease.isEmpty() && tasks.named('releaseHomemusicRelease').get().state.failure == null
+    }
+    doLast {
+        def script = rootProject.file('../scripts/publish-apk-to-repo.ps1').canonicalFile
+        def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+        def command = windows ? ['powershell.exe', '-ExecutionPolicy', 'Bypass'] : ['pwsh']
+        command.addAll(['-NoProfile', '-NonInteractive', '-File', script.absolutePath,
+                        '-ApkPath', builtHomeMusicRelease.apk.absolutePath,
+                        '-BuiltVersionCode', builtHomeMusicRelease.versionCode.toString()])
+        def process = new ProcessBuilder(command).directory(rootProject.projectDir).redirectErrorStream(true).start()
+        process.inputStream.withReader(java.nio.charset.Charset.defaultCharset().name()) { reader ->
+            reader.eachLine { logger.lifecycle(it) }
+        }
+        int exitCode = process.waitFor()
+        if (exitCode != 0) throw new GradleException("APK publication failed with exit code ${exitCode}")
+    }
+}
+
 // One-shot HomeMusic release: reserve the next patch, invoke an isolated Gradle build with explicit version properties,
 // then give the signed universal APK its versioned filename. Ordinary assemble tasks never touch release-version.txt.
 tasks.register('releaseHomemusicRelease') {
     group = 'release'
-    description = 'Builds the next versioned, signed HomeMusic release APK and advances release-version.txt.'
+    description = 'Builds and publishes the next HomeMusic release APK and advances release-version.txt.'
+    finalizedBy(publishHomeMusicApk)
     doLast {
         def versionFile = rootProject.file('release-version.txt')
         if (!versionFile.exists()) throw new GradleException("Missing release counter: ${versionFile}")
@@ -358,6 +384,13 @@ tasks.register('releaseHomemusicRelease') {
         if (target.exists() && !target.delete()) throw new GradleException("Could not replace ${target}")
         if (!source.renameTo(target)) throw new GradleException("Could not rename ${source} to ${target}")
         logger.lifecycle("Versioned HomeMusic APK: ${target}")
+        if (providers.gradleProperty('skipApkPublish').isPresent()) {
+            logger.lifecycle('APK publication skipped (-PskipApkPublish).')
+        } else if (!homemusicKeystoreFile.exists()) {
+            logger.warn('APK publication skipped: configure HomeMusic release signing in keystore.properties.')
+        } else {
+            builtHomeMusicRelease.putAll(apk: target, versionCode: versionCode)
+        }
     }
 }
 
