@@ -1,8 +1,8 @@
 {
-    "versionCode":  100040,
-    "versionName":  "1.0.4",
-    "notes":  "Новый эквалайзер и синхронизация пресетов",
-    "file":  "app-homemusic-release-1.0.4.apk",
-    "size":  15011469,
-    "sha256":  "56e018d6680f27fbcb4bd78209d8664513325cdc6b30eea2ebd7a1a8da30c030"
+    "versionCode":  100060,
+    "versionName":  "1.0.6",
+    "notes":  "",
+    "file":  "app-homemusic-release-1.0.6.apk",
+    "size":  15029641,
+    "sha256":  "9753e090dd06ce684dc1bf4d2248edcbe449b6f425230ba28bc787c4671f213e"
 }
