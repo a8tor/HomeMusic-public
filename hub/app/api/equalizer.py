@@ -7,11 +7,11 @@ from datetime import datetime
 from sqlite3 import SQLITE_CONSTRAINT_UNIQUE
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, TypeAdapter, ValidationError, field_validator
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -94,11 +94,19 @@ class SettingsUpdateIn(BaseModel):
         return value
 
 
-_ROUTE_KEY = TypeAdapter(Annotated[str, Field(pattern=r"^(?:speaker|wired|bluetooth|usb)(?::[A-Za-z0-9:._-]{1,120})?$")])
+_PHONE_ID_PATTERN = r"[0-9A-Fa-f-]{8,64}"
+_ROUTE_KEY = TypeAdapter(Annotated[str, Field(
+    max_length=191,
+    pattern=rf"^(?:v2:{_PHONE_ID_PATTERN}:)?"
+            r"(?:speaker|wired|bluetooth|usb)(?::[A-Za-z0-9:._-]{1,120})?$",
+)])
 _BLUETOOTH_MAC = re.compile(r"bluetooth:(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}")
 
 
-def _validated_route_key(route_key: str) -> str:
+def _validated_route_key(route_key: str, request: Request) -> str:
+    # Starlette's path regex can leave a final newline outside the captured parameter.
+    if route_key.startswith("v2:") and request.scope["path"].endswith("\n"):
+        route_key += "\n"
     # Fail before running the authentication and session dependencies.
     try:
         key = _ROUTE_KEY.validate_python(route_key)
@@ -106,9 +114,13 @@ def _validated_route_key(route_key: str) -> str:
         raise RequestValidationError([
             {**error, "loc": ("path", "route_key", *error["loc"])} for error in exc.errors()
         ]) from exc
+    prefix = ""
+    if key.startswith("v2:"):
+        _, phone_id, key = key.split(":", 2)
+        prefix = f"v2:{phone_id.lower()}:"
     if _BLUETOOTH_MAC.fullmatch(key):
-        return f"bluetooth:{key.split(':', 1)[1].upper()}"
-    return key
+        key = f"bluetooth:{key.split(':', 1)[1].upper()}"
+    return prefix + key
 
 
 RouteKey = Annotated[str, Depends(_validated_route_key)]
@@ -251,13 +263,20 @@ async def update_settings(body: SettingsUpdateIn, user: User = Depends(current_u
 
 
 @router.get("/route-presets", response_model=RoutePresetsOut)
-async def list_route_presets(user: User = Depends(current_user),
-                             s: AsyncSession = Depends(get_session, scope="function")):
+async def list_route_presets(
+    phone_id: Annotated[str | None, Query(pattern=rf"^{_PHONE_ID_PATTERN}$")] = None,
+    user: User = Depends(current_user),
+    s: AsyncSession = Depends(get_session, scope="function"),
+):
     route = AndroidEqRoutePreset
+    visible_routes = func.substr(route.route_key, 1, 3) != "v2:"
+    if phone_id is not None:
+        prefix = f"v2:{phone_id.lower()}:"
+        visible_routes = or_(visible_routes, func.substr(route.route_key, 1, len(prefix)) == prefix)
     result = await s.execute(select(route.route_key, route.route_label, route.preset_id,
                                     EqualizerPreset.name.label("preset_name"))
                              .join(EqualizerPreset, route.preset_id == EqualizerPreset.id)
-                             .where(route.user_id == user.id, EqualizerPreset.user_id == user.id)
+                             .where(route.user_id == user.id, EqualizerPreset.user_id == user.id, visible_routes)
                              .order_by(route.route_key))
     return {"items": result.mappings().all()}
 

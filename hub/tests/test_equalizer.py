@@ -267,6 +267,84 @@ async def test_route_preset_invalid_key(app, key):
             assert response.json()["detail"][0]["loc"] == ["path", "route_key"]
 
 
+async def test_route_preset_v2_phones_and_legacy_speaker_coexist(app):
+    async with app_client(app) as client:
+        expected = []
+        for gain, key in enumerate(("speaker", "v2:aaaaaaaa:speaker", "v2:bbbbbbbb:speaker")):
+            preset = await create_preset(client, f"Output {gain}", bands(gain))
+            response = await client.put(f"{ROUTE_PRESETS}/{key}", json={"preset_id": preset["id"]})
+            assert response.status_code == 200, response.text
+            item = {"route_key": key, "route_label": None, "preset_id": preset["id"], "preset_name": preset["name"]}
+            assert response.json() == item
+            expected.append(item)
+        phone_a = {"phone_id": "aaaaaaaa"}
+        phone_b = {"phone_id": "bbbbbbbb"}
+        assert (await client.get(ROUTE_PRESETS, params=phone_a)).json() == {"items": expected[:2]}
+        assert (await client.get(ROUTE_PRESETS, params=phone_b)).json() == {"items": [expected[0], expected[2]]}
+        assert (await client.delete(f"{ROUTE_PRESETS}/v2:aaaaaaaa:speaker")).status_code == 204
+        assert (await client.get(ROUTE_PRESETS, params=phone_a)).json() == {"items": [expected[0]]}
+        assert (await client.get(ROUTE_PRESETS, params=phone_b)).json() == {"items": [expected[0], expected[2]]}
+
+
+async def test_route_preset_v2_normalizes_phone_id_and_bluetooth_mac(app):
+    async with app_client(app) as client:
+        first = await create_preset(client, "First", bands())
+        second = await create_preset(client, "Second", bands(2))
+        key = "v2:abcd-1234:bluetooth:AA:BB:CC:DD:EE:FF"
+        variant = "v2:ABCD-1234:bluetooth:aa:bb:cc:dd:ee:ff"
+        response = await client.put(f"{ROUTE_PRESETS}/{variant}", json={"preset_id": first["id"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["route_key"] == key
+        response = await client.put(f"{ROUTE_PRESETS}/{key}", json={"preset_id": second["id"]})
+        assert response.status_code == 200, response.text
+        params = {"phone_id": "abcd-1234"}
+        assert (await client.get(ROUTE_PRESETS, params=params)).json() == {"items": [response.json()]}
+        async with session_scope() as s:
+            row = (await s.scalars(select(AndroidEqRoutePreset))).one()
+            assert (row.route_key, row.preset_id) == (key, second["id"])
+        assert (await client.delete(f"{ROUTE_PRESETS}/{variant}")).status_code == 204
+        assert (await client.get(ROUTE_PRESETS, params=params)).json() == {"items": []}
+
+
+@pytest.mark.parametrize("key", [
+    "v2:",
+    "v2::speaker",
+    "v2:id:",
+    "v2:id:headphones",
+    "v2:id:speaker:",
+    "v2:aaaaaaaa:",
+    "v2:aaaaaaaa:headphones",
+    "v2:aaaaaaaa:speaker:",
+    "v2:aaaaaaa:speaker",
+    "v2:" + "a" * 65 + ":speaker",
+    "v2:aaaaaaag:speaker",
+    "v2:aaaaaaaa:usb:port/one",
+    "v2:aaaaaaaa:speaker%0A",
+])
+async def test_route_preset_v2_invalid_key(app, key):
+    async with app_client(app, login=None) as client:
+        url = f"{ROUTE_PRESETS}/{key}"
+        for response in (await client.put(url, json={"preset_id": 1}), await client.delete(url)):
+            assert response.status_code == 422, response.text
+            assert response.json()["detail"][0]["loc"] == ["path", "route_key"]
+
+
+async def test_route_preset_v2_key_length_limit(app):
+    async with app_client(app) as client:
+        preset = await create_preset(client, "Output", bands())
+        key = f"v2:{'a' * 64}:bluetooth:{'X' * 111}yZ"
+        assert len(key) == 191
+        response = await client.put(f"{ROUTE_PRESETS}/{key}", json={"preset_id": preset["id"]})
+        assert response.status_code == 200, response.text
+        assert response.json()["route_key"] == key
+        for invalid_key in (key + "x", key + "x" * 7):
+            url = f"{ROUTE_PRESETS}/{invalid_key}"
+            for invalid in (await client.put(url, json={"preset_id": preset["id"]}), await client.delete(url)):
+                assert invalid.status_code == 422, invalid.text
+                assert invalid.json()["detail"][0]["loc"] == ["path", "route_key"]
+        assert (await client.get(ROUTE_PRESETS, params={"phone_id": "a" * 64})).json() == {"items": [response.json()]}
+
+
 async def test_route_preset_rejects_foreign_or_missing_preset(app):
     async with app_client(app) as owner:
         preset = await create_preset(owner, "Private", bands())
@@ -328,3 +406,63 @@ async def test_route_preset_user_isolation(app):
             assert response.status_code == 200, response.text
             assert (await other.get(ROUTE_PRESETS)).json() == {"items": [response.json()]}
         assert (await owner.get(ROUTE_PRESETS)).json() == {"items": [owner_item]}
+
+
+async def test_list_route_presets_filters_by_phone(app):
+    async with app_client(app) as client:
+        preset = await create_preset(client, "Output", bands())
+        headset = "bluetooth:AA:BB:CC:DD:EE:FF"
+        phone_speaker = "v2:abcd-1234:speaker"
+        phone_usb = "v2:abcd-1234:usb:port-1"
+        other_speaker = "v2:abcd-1234a:speaker"
+        items = {}
+        for key in (other_speaker, phone_usb, "speaker", phone_speaker, headset):
+            response = await client.put(f"{ROUTE_PRESETS}/{key}", json={"preset_id": preset["id"], "route_label": "Output"})
+            assert response.status_code == 200, response.text
+            items[key] = response.json()
+
+        legacy = [items[headset], items["speaker"]]
+        scoped = [*legacy, items[phone_speaker], items[phone_usb]]
+        for params, expected in (
+            ({}, legacy),
+            ({"phone_id": "abcd-1234"}, scoped),
+            ({"phone_id": "ABCD-1234"}, scoped),
+            ({"phone_id": "cccccccc"}, legacy),
+        ):
+            response = await client.get(ROUTE_PRESETS, params=params)
+            assert response.status_code == 200, response.text
+            assert response.json() == {"items": expected}
+
+
+@pytest.mark.parametrize("phone_id", ["", "aaaaaaa", "a" * 65, "aaaaaaag", "abcde%12", "abcde_12", "abcd1234\n"])
+async def test_list_route_presets_rejects_invalid_phone_id(app, phone_id):
+    async with app_client(app) as client:
+        response = await client.get(ROUTE_PRESETS, params={"phone_id": phone_id})
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"][0]["loc"] == ["query", "phone_id"]
+
+
+async def test_list_route_presets_for_phone_does_not_create_rows(app):
+    async with app_client(app) as client:
+        response = await client.get(ROUTE_PRESETS, params={"phone_id": "aaaaaaaa"})
+        assert response.status_code == 200, response.text
+        assert response.json() == {"items": []}
+    async with session_scope() as s:
+        assert await s.scalar(select(AndroidEqRoutePreset)) is None
+
+
+async def test_list_route_presets_for_phone_isolates_users(app):
+    async with app_client(app) as owner, app_client(app, login=("other", "otherpw")) as other:
+        accounts = ((owner, "Owner"), (other, "Other"))
+        for client, name in accounts:
+            preset = await create_preset(client, name, bands())
+            for key in ("speaker", "v2:aaaaaaaa:speaker", "v2:bbbbbbbb:speaker"):
+                response = await client.put(f"{ROUTE_PRESETS}/{key}", json={"preset_id": preset["id"]})
+                assert response.status_code == 200, response.text
+
+        for client, name in accounts:
+            response = await client.get(ROUTE_PRESETS, params={"phone_id": "aaaaaaaa"})
+            assert response.status_code == 200, response.text
+            assert [(item["route_key"], item["preset_name"]) for item in response.json()["items"]] == [
+                ("speaker", name), ("v2:aaaaaaaa:speaker", name),
+            ]
