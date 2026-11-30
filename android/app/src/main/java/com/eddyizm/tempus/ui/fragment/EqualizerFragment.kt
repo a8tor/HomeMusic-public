@@ -94,6 +94,7 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
             val binder = service as BaseMediaService.LocalBinder
             equalizerBinder = binder
             equalizerSync = binder.getEqualizerSync().also { seenRouteWrite = it.routeWriteVersion }
+            equalizerSync?.refreshRouteIdentity()
             binder.refreshEqualizerOutputRoute()
             refreshControls()
         }
@@ -301,7 +302,7 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
             renderDevices(items)
             return
         }
-        val canRead = OutputRoute.canReadBluetoothAddress(requireContext())
+        val canRead = OutputRoute.canReadBluetoothAddress(context)
         val token = sync?.sessionToken
         val signedIn = sync != null && token != null && sync.isCurrentSession(token)
         val bindings = if (signedIn) sync.routePresets else emptyMap()
@@ -460,7 +461,7 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
 
     private fun valid(target: Target): Boolean = view != null && equalizerSync === target.sync &&
         target.sync.isCurrentSession(target.token) &&
-        (target.route.deviceKey == null || OutputRoute.canReadBluetoothAddress(requireContext()))
+        (target.route.deviceKey == null || OutputRoute.canReadBluetoothAddress(context))
 
     private fun openSheet(target: Target) {
         if (!valid(target)) return

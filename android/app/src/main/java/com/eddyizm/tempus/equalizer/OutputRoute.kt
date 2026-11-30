@@ -30,9 +30,16 @@ data class OutputRoute(val category: String, val deviceKey: String?, val label: 
             return OutputRoute(category, address, label)
         }
 
-        internal fun canReadBluetoothAddress(context: Context): Boolean =
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+        internal fun canReadBluetoothAddress(context: Context?, sdkInt: Int = Build.VERSION.SDK_INT): Boolean {
+            if (context == null) return false
+            if (sdkInt < Build.VERSION_CODES.S) return true
+            return try {
                 context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            } catch (_: RuntimeException) {
+                // Platform permission checks can fail; continue with a category-only route.
+                false
+            }
+        }
 
         internal fun categoryForType(type: Int): String? = when (type) {
             AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,

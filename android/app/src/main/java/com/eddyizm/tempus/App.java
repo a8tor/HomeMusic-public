@@ -21,8 +21,8 @@ import com.eddyizm.tempus.util.Preferences;
 import cat.ereza.customactivityoncrash.config.CaocConfig;
 
 public class App extends Application {
-    private static App instance;
-    private static Context context;
+    private static volatile App instance;
+    private static volatile Context context;
     private static Subsonic subsonic;
     private static Github github;
     private static SharedPreferences preferences;
@@ -31,6 +31,8 @@ public class App extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        context = getApplicationContext();
+        instance = this;
 
         // Capture crash logs
         CaocConfig.Builder.create()
@@ -52,27 +54,27 @@ public class App extends Application {
         String themePref = sharedPreferences.getString(Preferences.THEME, ThemeHelper.DEFAULT_MODE);
         ThemeHelper.applyTheme(themePref);
 
-        instance = new App();
-        context = getApplicationContext();
         preferences = PreferenceManager.getDefaultSharedPreferences(context);
 
         ClientCertManager.setupSslSocketFactory(context);
     }
 
+    @NonNull
     public static App getInstance() {
-        if (instance == null) {
-            instance = new App();
+        App app = instance;
+        if (app == null) {
+            throw new IllegalStateException("App is not initialized; call after Application.onCreate starts");
         }
-
-        return instance;
+        return app;
     }
 
+    @NonNull
     public static Context getContext() {
-        if (context == null) {
-            context = getInstance();
+        Context appContext = context;
+        if (appContext == null) {
+            throw new IllegalStateException("Application context is not initialized; call after Application.onCreate starts");
         }
-
-        return context;
+        return appContext;
     }
 
     public static Subsonic getSubsonicClientInstance(boolean override) {

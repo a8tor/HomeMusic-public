@@ -27,7 +27,8 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
     private val main = Handler(Looper.getMainLooper())
     private val repository = EqualizerRepository()
     private var account: String? = null
-    val routeKeys by lazy { RouteKeyCodec.from(App.getInstance()) }
+    private val routeKeyReader = RouteKeyCodec.Reader { RouteKeyCodec.from(App.getContext()) }
+    val routeKeys: RouteKeyCodec get() = routeKeyReader.current
     var loadingRoutes = false
         private set
     var routeLoadFailed = false
@@ -74,6 +75,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
     fun start() {
         active = true
         if (HubConfig.isEnabled()) {
+            routeKeyReader.retry()
             App.getInstance().preferences.registerOnSharedPreferenceChangeListener(accountListener)
             refreshAccount()
         }
@@ -113,8 +115,15 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         loadRoutes()
     }
 
+    /** Keep the codec stable across each load/write; retry when the screen is opened again. */
+    fun refreshRouteIdentity() {
+        if (!isCurrentSession(generation) || loadingRoutes || pendingRoutes.isNotEmpty()) return
+        if (routeKeyReader.retry()) loadRoutes()
+    }
+
     fun retryLoads() {
         if (!isCurrentSession(generation)) return
+        refreshRouteIdentity()
         if (presetLoadFailed && !loadingPresets) loadPresets()
         if (routeLoadFailed && !loadingRoutes) loadRoutes()
     }
@@ -172,7 +181,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
 
     fun copyLegacy(legacyKey: String) {
         val codec = routeKeys
-        val target = codec.copyTarget(legacyKey, OutputRoute.canReadBluetoothAddress(App.getInstance())) ?: return
+        val target = codec.copyTarget(legacyKey, OutputRoute.canReadBluetoothAddress(App.getContext())) ?: return
         if (!editable(target) || target in confirmedRoutes) return
         val source = confirmedRoutes[legacyKey] ?: return
         val optimistic = source.copy(routeKey = target)
@@ -184,7 +193,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
     private fun editable(key: String): Boolean {
         if (!isCurrentSession(generation) || loadingRoutes || key in pendingRoutes) return false
         val route = routeKeys.localPart(key)?.let(OutputRoute::fromKey) ?: return false
-        return route.deviceKey == null || OutputRoute.canReadBluetoothAddress(App.getInstance())
+        return route.deviceKey == null || OutputRoute.canReadBluetoothAddress(App.getContext())
     }
 
     fun setRoutePreset(key: String, presetId: Long, routeLabel: String?) {

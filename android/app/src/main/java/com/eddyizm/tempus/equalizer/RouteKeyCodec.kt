@@ -25,13 +25,27 @@ internal class RouteKeyCodec private constructor(val phoneId: String?) {
         return bindingKey(route)
     }
 
+    /** Holds a consistent route scope between explicit refreshes; only success stops retries. */
+    internal class Reader(private val read: () -> RouteKeyCodec) {
+        var current = fromId(null)
+            private set
+
+        fun retry(): Boolean {
+            if (current.phoneId != null) return false
+            val codec = read()
+            if (codec.phoneId == null) return false
+            current = codec
+            return true
+        }
+    }
+
     companion object {
         private const val TAG = "RouteKeyCodec"
         private val PHONE_ID = Regex("[0-9a-f-]{8,64}")
 
-        fun from(context: Context): RouteKeyCodec {
+        fun from(context: Context?): RouteKeyCodec {
             val id = try {
-                Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+                context?.let { Settings.Secure.getString(it.contentResolver, Settings.Secure.ANDROID_ID) }
             } catch (e: Exception) {
                 Log.w(TAG, "ANDROID_ID read=error length=unavailable valid=false exception=${e.javaClass.simpleName}; using legacy EQ routes")
                 return fromId(null)

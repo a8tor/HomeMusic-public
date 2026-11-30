@@ -1,10 +1,19 @@
 package com.eddyizm.tempus.equalizer
 
+import android.Manifest
+import android.content.ContentResolver
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.Mockito.mockStatic
+import org.mockito.kotlin.mock
+import org.mockito.kotlin.whenever
 
 class RouteKeyCodecTest {
     private val phone = RouteKeyCodec.fromId("AB1234CD")
@@ -41,6 +50,47 @@ class RouteKeyCodecTest {
             assertNull(codec.localPart(phone.bindingKey(speaker)))
             assertNull(codec.copyTarget("speaker", true))
         }
+    }
+
+    @Test
+    fun retriesAndroidIdAfterResolverFailureAndKeepsSuccessfulScope() {
+        val context = mock<Context>()
+        val resolver = mock<ContentResolver>()
+        whenever(context.contentResolver).thenThrow(IllegalStateException("resolver unavailable")).thenReturn(resolver)
+        mockStatic(Settings.Secure::class.java).use { secure ->
+            secure.`when`<String> { Settings.Secure.getString(resolver, Settings.Secure.ANDROID_ID) }
+                .thenReturn("AB1234CD")
+            val reader = RouteKeyCodec.Reader { RouteKeyCodec.from(context) }
+            assertFalse(reader.retry())
+            assertNull(reader.current.phoneId)
+            assertEquals("speaker", reader.current.bindingKey(speaker))
+            assertTrue(reader.retry())
+            assertEquals(phone.bindingKey(headset), reader.current.bindingKey(headset))
+            assertFalse(reader.retry())
+            secure.verify { Settings.Secure.getString(resolver, Settings.Secure.ANDROID_ID) }
+        }
+    }
+
+    @Test
+    fun deniedOrFailedPermissionStillAllowsCategoryKey() {
+        val context = mock<Context>()
+        whenever(context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT))
+            .thenReturn(PackageManager.PERMISSION_DENIED)
+            .thenThrow(SecurityException("permission check failed"))
+            .thenReturn(PackageManager.PERMISSION_GRANTED)
+        repeat(2) {
+            val canRead = OutputRoute.canReadBluetoothAddress(context, Build.VERSION_CODES.S)
+            assertFalse(canRead)
+            assertNull(phone.copyTarget(headset.routeKey, canRead))
+            assertEquals("v2:ab1234cd:bluetooth", phone.copyTarget("bluetooth", canRead))
+        }
+        assertTrue(OutputRoute.canReadBluetoothAddress(context, Build.VERSION_CODES.S))
+    }
+
+    @Test
+    fun noContextFallsBackWithoutThrowing() {
+        assertFalse(OutputRoute.canReadBluetoothAddress(null, Build.VERSION_CODES.S))
+        assertEquals("bluetooth", RouteKeyCodec.from(null).bindingKey(OutputRoute("bluetooth", null, null)))
     }
 
     @Test
