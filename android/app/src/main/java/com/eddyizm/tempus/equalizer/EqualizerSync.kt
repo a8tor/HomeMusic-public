@@ -52,6 +52,9 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         private set
     private var active = false
     private var generation = 0L
+    // Manual edits clear Hub's active preset, but must not clear the editing target in Sound.
+    private var editingPresetId: Long? = null
+    private var savingPresetId: Long? = null
     private var curveRevision = 0L
     private var enabledRevision = 0L
     private val flush = Runnable { flushBands() }
@@ -65,7 +68,12 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
     }
 
     val presets: List<EqPreset> get() = if (canManagePresets) cache?.presets.orEmpty() else emptyList()
-    val activePresetId: Long? get() = cache?.settings?.activePresetId?.takeIf { canManagePresets }
+    private val selectedPresetId: Long? get() = cache?.settings?.activePresetId ?: editingPresetId
+
+    fun presetEditState(): PresetEditState {
+        val selected = presets.firstOrNull { it.id == selectedPresetId }
+        return PresetEditState(selected, manager.captureBands(), loadingPresets || savingPresetId != null)
+    }
     val canManagePresets: Boolean get() = isCurrentSession(generation)
     val sessionToken: Long get() = generation
 
@@ -95,6 +103,8 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         pendingBands = null
         account = current
         generation++
+        editingPresetId = null
+        savingPresetId = null
         pendingRoutes.clear()
         failedRoute = null
         retryMutation = null
@@ -141,6 +151,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
                 val local = checkNotNull(cache).settings
                 val loaded = if (curveRevision == curveAtLoad) settings else local
                 val merged = loaded.copy(enabled = if (enabledRevision == enabledAtLoad) settings.enabled else local.enabled)
+                if (presets.none { it.id == editingPresetId }) editingPresetId = null
                 manager.useSettings(merged, apply = false)
                 store(Cache(presets, merged), notify = false)
             }
@@ -291,6 +302,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
 
     private fun bandsChanged() {
         val local = cache ?: return
+        editingPresetId = selectedPresetId
         curveRevision++
         val bands = manager.captureBands()
         pendingBands = bands
@@ -325,6 +337,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         main.removeCallbacks(flush)
         pendingBands = null
         val revision = ++curveRevision
+        editingPresetId = id
         val settings = local.settings.copy(bands = preset.bands, activePresetId = id)
         manager.useSettings(settings)
         store(local.copy(settings = settings))
@@ -349,18 +362,52 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         }
     }
 
-    fun renamePreset(id: Long, name: String) =
-        request("rename preset", { repository.renamePreset(it, id, name) }, ::upsertPreset)
-
-    private fun upsertPreset(preset: EqPreset) {
-        val local = checkNotNull(cache)
-        store(local.copy(presets = (local.presets.filterNot { it.id == preset.id } + preset).sortedBy { it.name }))
+    fun savePresetChanges(completed: (Boolean) -> Unit) {
+        val state = presetEditState()
+        val id = state.selected?.id ?: return
+        if (!state.canSave) return
+        val revision = curveRevision
+        savingPresetId = id
+        onChanged()
+        request("update preset bands", { account ->
+            runCatching {
+                repository.updatePreset(account, id, EqPresetUpdate(bands = state.currentBands)).also {
+                    check(it.id == id && it.bands == state.currentBands)
+                }
+            }.onFailure { Log.w(TAG, "EQ preset bands update failed", it) }
+        }) { result ->
+            savingPresetId = null
+            // Hub clears active_preset_id on a changed preset. Never overwrite a newer selection.
+            result.onSuccess { upsertPreset(it, clearActive = curveRevision == revision) }
+            if (result.isFailure) onChanged()
+            completed(result.isSuccess)
+        }
     }
 
-    fun deletePreset(id: Long) = request("delete preset", { repository.deletePreset(it, id) }) {
+    fun renamePreset(id: Long, name: String) {
+        if (!canEditSelectedPreset(id)) return
+        request("rename preset", { repository.updatePreset(it, id, EqPresetUpdate(name = name)) }) { upsertPreset(it) }
+    }
+
+    private fun canEditSelectedPreset(id: Long) = presetEditState().let { it.canManage && it.selected?.id == id }
+
+    private fun upsertPreset(preset: EqPreset, clearActive: Boolean = false) {
         val local = checkNotNull(cache)
-        val settings = if (local.settings.activePresetId == id) local.settings.copy(activePresetId = null) else local.settings
-        store(Cache(local.presets.filterNot { it.id == id }, settings))
+        val settings = if (clearActive && local.settings.activePresetId == preset.id) {
+            editingPresetId = preset.id
+            local.settings.copy(activePresetId = null)
+        } else local.settings
+        store(Cache((local.presets.filterNot { it.id == preset.id } + preset).sortedBy { it.name }, settings))
+    }
+
+    fun deletePreset(id: Long) {
+        if (!canEditSelectedPreset(id)) return
+        request("delete preset", { repository.deletePreset(it, id) }) {
+            val local = checkNotNull(cache)
+            val settings = if (local.settings.activePresetId == id) local.settings.copy(activePresetId = null) else local.settings
+            if (editingPresetId == id) editingPresetId = null
+            store(Cache(local.presets.filterNot { it.id == id }, settings))
+        }
     }
 
     private fun store(value: Cache, notify: Boolean = true) {

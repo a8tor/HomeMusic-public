@@ -36,6 +36,8 @@ import com.eddyizm.tempus.equalizer.EqPreset
 import com.eddyizm.tempus.equalizer.OutputState
 import com.eddyizm.tempus.equalizer.EqualizerManager
 import com.eddyizm.tempus.equalizer.EqualizerSync
+import com.eddyizm.tempus.equalizer.PresetEditState.Companion.STEPS_PER_DB
+import com.eddyizm.tempus.equalizer.PresetEditState.Companion.sliderProgress
 import com.eddyizm.tempus.equalizer.OutputRoute
 import com.eddyizm.tempus.service.BaseMediaService
 import com.eddyizm.tempus.service.MediaService
@@ -60,6 +62,12 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
     private val presetButtons = mutableMapOf<Long, RadioButton>()
     private lateinit var presetsContainer: LinearLayout
     private lateinit var savePresetButton: Button
+    private lateinit var saveChangesButton: Button
+    private lateinit var renamePresetButton: Button
+    private lateinit var deletePresetButton: Button
+    private lateinit var presetActions: View
+    private lateinit var presetSelection: TextView
+    private lateinit var presetDirty: TextView
     private data class Target(val key: String, val route: OutputRoute, val title: String,
                               val sync: EqualizerSync, val token: Long)
     private data class DeviceItem(val id: String, val text: String, val actionLabel: String? = null,
@@ -147,6 +155,12 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         resetButton = view.findViewById(R.id.equalizer_reset_button)
         presetsContainer = view.findViewById(R.id.eq_presets_container)
         savePresetButton = view.findViewById(R.id.equalizer_save_preset_button)
+        saveChangesButton = view.findViewById(R.id.eq_save_changes)
+        renamePresetButton = view.findViewById(R.id.eq_rename_preset)
+        deletePresetButton = view.findViewById(R.id.eq_delete_preset)
+        presetActions = view.findViewById(R.id.eq_preset_actions)
+        presetSelection = view.findViewById(R.id.eq_preset_selection)
+        presetDirty = view.findViewById(R.id.eq_preset_dirty)
         sound = view.findViewById(R.id.eq_sound)
         devices = view.findViewById(R.id.eq_devices)
         overrideMessage = view.findViewById(R.id.eq_override)
@@ -169,6 +183,25 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         savePresetButton.setOnClickListener {
             val sync = equalizerSync ?: return@setOnClickListener
             promptName(sync) { name -> createPreset(sync, name) }
+        }
+        saveChangesButton.setOnClickListener {
+            val sync = equalizerSync ?: return@setOnClickListener
+            sync.savePresetChanges completed@{ success ->
+                if (view !== this.view || equalizerSync !== sync) return@completed
+                val message = if (success) R.string.eq_preset_changes_saved else R.string.eq_preset_changes_error
+                Toast.makeText(requireContext(), message, Toast.LENGTH_SHORT).show()
+            }
+            refreshPresetActions(sync)
+        }
+        renamePresetButton.setOnClickListener {
+            val sync = equalizerSync ?: return@setOnClickListener
+            val preset = sync.presetEditState().takeIf { it.canManage }?.selected ?: return@setOnClickListener
+            promptName(sync, preset.name) { name -> sync.renamePreset(preset.id, name) }
+        }
+        deletePresetButton.setOnClickListener {
+            val sync = equalizerSync ?: return@setOnClickListener
+            val preset = sync.presetEditState().takeIf { it.canManage }?.selected ?: return@setOnClickListener
+            confirmDeletePreset(sync, preset)
         }
         val container = view.findViewById<LinearLayout>(R.id.eq_bands_container)
         EqualizerManager.BAND_FREQUENCIES_HZ.forEach { frequency ->
@@ -230,7 +263,7 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         resetButton.isEnabled = available
         bandSeekBars.forEachIndexed { index, slider ->
             slider.isEnabled = available && enabled
-            slider.progress = toProgress(gains[index])
+            slider.progress = sliderProgress(gains[index])
         }
         refreshPresets(sync, available)
         selectedTarget?.let { if (!valid(it)) sheet?.dismiss() }
@@ -244,36 +277,41 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
     }
 
     private fun refreshPresets(sync: EqualizerSync?, available: Boolean) {
-        val canManage = sync?.canManagePresets == true
-        savePresetButton.visibility = if (canManage) View.VISIBLE else View.GONE
+        presetActions.isVisible = sync?.canManagePresets == true
         val presets = sync?.presets.orEmpty()
         if (renderedPresets != presets) {
             renderedPresets = presets
             presetsContainer.removeAllViews()
             presetButtons.clear()
             for (preset in presets) {
-                val row = LinearLayout(requireContext()).apply { gravity = Gravity.CENTER_VERTICAL }
                 val select = RadioButton(requireContext()).apply {
                     text = preset.name
+                    minimumHeight = dp(48)
                     setOnClickListener {
                         equalizerSync?.applyPreset(preset.id)
                         refreshControls()
                     }
                 }
                 presetButtons[preset.id] = select
-                row.addView(select, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                row.addView(Button(requireContext()).apply {
-                    setText(R.string.equalizer_preset_edit)
-                    contentDescription = getString(R.string.equalizer_preset_manage, preset.name)
-                    setOnClickListener { managePreset(preset) }
-                })
-                presetsContainer.addView(row)
+                presetsContainer.addView(select, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, WRAP_CONTENT))
             }
         }
-        for ((id, button) in presetButtons) {
-            button.isEnabled = available
-            button.isChecked = id == sync?.activePresetId
-        }
+        for (button in presetButtons.values) button.isEnabled = available
+        refreshPresetActions(sync)
+    }
+
+    private fun refreshPresetActions(sync: EqualizerSync?) {
+        val state = sync?.presetEditState()
+        val selected = state?.selected
+        val selection = if (selected == null) getString(R.string.eq_global)
+            else getString(R.string.eq_selected_preset, selected.name)
+        if (presetSelection.text.toString() != selection) presetSelection.text = selection
+        presetDirty.isVisible = state?.isDirty == true
+        saveChangesButton.isEnabled = state?.canSave == true
+        renamePresetButton.isEnabled = state?.canManage == true
+        deletePresetButton.isEnabled = state?.canManage == true
+        for ((id, button) in presetButtons) button.isChecked = id == selected?.id
     }
 
     private fun categoryName(category: String) = getString(when (category) {
@@ -554,25 +592,16 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         }
     }
 
-    private fun managePreset(preset: EqPreset) {
-        val sync = equalizerSync ?: return
+    private fun confirmDeletePreset(sync: EqualizerSync, preset: EqPreset) {
         val token = sync.sessionToken
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle(preset.name)
-            .setItems(arrayOf(getString(R.string.equalizer_preset_rename), getString(R.string.equalizer_preset_delete))) { _, which ->
-                if (equalizerSync !== sync || !sync.isCurrentSession(token)) return@setItems
-                if (which == 0) {
-                    promptName(sync, preset.name) { name -> sync.renamePreset(preset.id, name) }
-                } else {
-                    MaterialAlertDialogBuilder(requireContext())
-                        .setMessage(getString(R.string.equalizer_preset_delete_confirm, preset.name))
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .setPositiveButton(R.string.equalizer_preset_delete) { _, _ ->
-                            if (equalizerSync === sync && sync.isCurrentSession(token)) sync.deletePreset(preset.id)
-                        }
-                        .show()
-                }
-            }.show()
+            .setTitle(R.string.equalizer_preset_delete_title)
+            .setMessage(getString(R.string.equalizer_preset_delete_confirm, preset.name))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.equalizer_preset_delete) { _, _ ->
+                if (equalizerSync === sync && sync.isCurrentSession(token)) sync.deletePreset(preset.id)
+            }
+            .show()
     }
 
     private fun promptName(sync: EqualizerSync, initialName: String = "", submit: (String) -> Unit) {
@@ -622,14 +651,18 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         }
         val slider = SeekBar(requireContext()).apply {
             contentDescription = frequencyLabel.text
-            max = toProgress(maxGainDb)
+            max = sliderProgress(maxGainDb)
             keyProgressIncrement = STEPS_PER_DB
-            progress = toProgress(0f)
+            progress = sliderProgress(0f)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                     val gain = (progress + (minGainDb * STEPS_PER_DB).roundToInt()) / STEPS_PER_DB.toFloat()
                     gainLabel.text = formatGain(gain)
-                    if (fromUser) equalizerSync?.setBandGain(frequency, gain)
+                    if (fromUser) {
+                        val sync = equalizerSync ?: return
+                        sync.setBandGain(frequency, gain)
+                        refreshPresetActions(sync)
+                    }
                 }
 
                 override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
@@ -643,15 +676,12 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         container.addView(row)
     }
 
-    private fun toProgress(gainDb: Float): Int = ((gainDb - minGainDb) * STEPS_PER_DB).roundToInt()
-
     private fun formatGain(gainDb: Float): String =
         getString(R.string.equalizer_gain_db, (if (gainDb > 0f) "+" else "") + gainFormat.format(gainDb))
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
     private companion object {
-        const val STEPS_PER_DB = 100
         const val SELECTED_TAB = "eq_selected_tab"
         val CATEGORIES = listOf("speaker", "wired", "bluetooth", "usb")
         val ADDRESS_LABEL = Regex("(?i)[0-9a-f]{2}(?:[:_.-][0-9a-f]{2}){5}|[0-9a-f]{12,}|(?:[0-9a-f]{8}-[0-9a-f-]{27,})")

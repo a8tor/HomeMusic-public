@@ -757,8 +757,12 @@
     <string name="equalizer_unavailable_android_version">Эквалайзер недоступен на этой версии Android.</string>
     <string name="equalizer_unavailable_device">Эквалайзер недоступен на этом устройстве.</string>
     <string name="equalizer_preset_save">Сохранить пресет</string>
-    <string name="equalizer_preset_edit">Изменить</string>
-    <string name="equalizer_preset_manage">Изменить пресет «%1$s»</string>
+    <string name="eq_save_changes">Сохранить изменения</string>
+    <string name="eq_selected_preset">Выбран пресет: %1$s</string>
+    <string name="eq_preset_dirty">Полосы изменены, но не сохранены в пресет</string>
+    <string name="eq_preset_changes_saved">Изменения пресета сохранены</string>
+    <string name="eq_preset_changes_error">Не удалось сохранить изменения пресета. Повторите попытку.</string>
+    <string name="eq_rename">Переименовать</string>
     <string name="eq_navigate_up">Назад</string>
     <string name="eq_sound">Звук</string>
     <string name="eq_devices">Устройства</string>
@@ -810,8 +814,9 @@
     <string name="eq_legacy_mode">Не удалось определить телефон. Привязки общие для аккаунта.</string>
     <string name="eq_legacy_scope">Эта привязка сохраняется для аккаунта без привязки к конкретному телефону.</string>
     <string name="equalizer_preset_rename">Переименовать пресет</string>
-    <string name="equalizer_preset_delete">Удалить пресет</string>
-    <string name="equalizer_preset_delete_confirm">Удалить пресет «%1$s»?</string>
+    <string name="equalizer_preset_delete">Удалить</string>
+    <string name="equalizer_preset_delete_title">Удалить пресет?</string>
+    <string name="equalizer_preset_delete_confirm">Пресет «%1$s» будет удалён без возможности восстановления.</string>
     <string name="equalizer_preset_name">Название пресета</string>
     <string name="equalizer_preset_name_required">Введите название пресета</string>
     <string name="equalizer_frequency_hz">%1$d Гц</string>

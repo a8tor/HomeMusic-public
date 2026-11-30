@@ -43,8 +43,8 @@ internal class EqualizerRepository {
         api.createPreset(EqPresetUpdate(name, bands)).body().also { validate(it.bands) }
     }
 
-    fun renamePreset(account: String, id: Long, name: String) = session(account) { api ->
-        api.updatePreset(id, EqPresetUpdate(name = name)).body().also { validate(it.bands) }
+    fun updatePreset(account: String, id: Long, update: EqPresetUpdate) = session(account) { api ->
+        api.updatePreset(id, update).body().also { validate(it.bands) }
     }
 
     fun deletePreset(account: String, id: Long) = session(account) { api ->

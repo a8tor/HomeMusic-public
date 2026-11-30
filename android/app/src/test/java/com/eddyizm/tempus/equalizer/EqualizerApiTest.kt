@@ -1,6 +1,8 @@
 package com.eddyizm.tempus.equalizer
 
 import com.google.gson.Gson
+import com.google.gson.JsonParser
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -13,6 +15,19 @@ class EqualizerApiTest {
     private val api = Retrofit.Builder().baseUrl("https://example.test/")
         .addConverterFactory(GsonConverterFactory.create(gson))
         .build().create(EqualizerApi::class.java)
+
+    @Test
+    fun updatesPresetBandsWithoutSendingNameOrActivePresetId() {
+        val bands = EqualizerManager.BAND_FREQUENCIES_HZ.map { EqBand(it, 2.5f) }
+        val request = api.updatePreset(7, EqPresetUpdate(bands = bands)).request()
+        val buffer = Buffer()
+        requireNotNull(request.body).writeTo(buffer)
+        val payload = JsonParser.parseString(buffer.readUtf8()).asJsonObject
+        assertEquals("PUT", request.method)
+        assertEquals("/api/equalizer/presets/7", request.url.encodedPath)
+        assertEquals(setOf("bands"), payload.keySet())
+        assertEquals(gson.toJsonTree(bands), payload.getAsJsonArray("bands"))
+    }
 
     @Test
     fun loadsLegacyWithoutQueryAndSendsValidIdAsPhoneId() {

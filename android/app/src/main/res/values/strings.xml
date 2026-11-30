@@ -743,8 +743,12 @@
     <string name="equalizer_unavailable_android_version">Equalizer is unavailable on this version of Android.</string>
     <string name="equalizer_unavailable_device">Equalizer is unavailable on this device.</string>
     <string name="equalizer_preset_save">Save preset</string>
-    <string name="equalizer_preset_edit">Edit</string>
-    <string name="equalizer_preset_manage">Edit preset %1$s</string>
+    <string name="eq_save_changes">Save changes</string>
+    <string name="eq_selected_preset">Selected preset: %1$s</string>
+    <string name="eq_preset_dirty">Unsaved band changes</string>
+    <string name="eq_preset_changes_saved">Preset changes saved</string>
+    <string name="eq_preset_changes_error">Could not save preset changes. Try again.</string>
+    <string name="eq_rename">Rename</string>
     <string name="eq_navigate_up">Navigate up</string>
     <string name="eq_sound">Sound</string>
     <string name="eq_devices">Devices</string>
@@ -796,8 +800,9 @@
     <string name="eq_legacy_mode">Couldn\'t identify this phone. Assignments are shared across the account.</string>
     <string name="eq_legacy_scope">This assignment is saved to the account without linking it to a specific phone.</string>
     <string name="equalizer_preset_rename">Rename preset</string>
-    <string name="equalizer_preset_delete">Delete preset</string>
-    <string name="equalizer_preset_delete_confirm">Delete preset «%1$s»?</string>
+    <string name="equalizer_preset_delete">Delete</string>
+    <string name="equalizer_preset_delete_title">Delete preset?</string>
+    <string name="equalizer_preset_delete_confirm">The preset “%1$s” will be permanently deleted.</string>
     <string name="equalizer_preset_name">Preset name</string>
     <string name="equalizer_preset_name_required">Enter a preset name</string>
     <string name="equalizer_frequency_hz">%1$d Hz</string>
