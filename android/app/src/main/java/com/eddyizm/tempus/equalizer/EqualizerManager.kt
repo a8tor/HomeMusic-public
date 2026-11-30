@@ -114,8 +114,8 @@ class EqualizerManager internal constructor(private val backend: EqualizerBacken
         internal fun resolveOutputPreset(
             route: OutputRoute?, codec: RouteKeyCodec, bindings: Map<String, EqRoutePreset>, presets: List<EqPreset>
         ): EqPreset? = route?.let {
-            sequenceOf(codec.scoped(it), codec.scoped(it.copy(deviceKey = null)))
-                .filterNotNull().distinct().firstNotNullOfOrNull { key ->
+            sequenceOf(codec.bindingKey(it), codec.bindingKey(it.copy(deviceKey = null)))
+                .distinct().firstNotNullOfOrNull { key ->
                     bindings[key]?.let { binding -> presets.firstOrNull { preset -> preset.id == binding.presetId } }
                 }
         }

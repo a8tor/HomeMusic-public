@@ -788,11 +788,13 @@
     <string name="eq_assignment_saved">Assignment updated.</string>
     <string name="eq_loading">Loading…</string>
     <string name="eq_save_error">Couldn\'t save the assignment.</string>
-    <string name="eq_load_error">Couldn\'t load assignments.</string>
+    <string name="eq_load_error">Couldn\'t load assignments. Retry or assign a preset to an output below.</string>
+    <string name="eq_no_assignments">No assignments yet. Tap an output or output type below and choose a preset.</string>
     <string name="eq_preset_load_error">Couldn’t load presets.</string>
     <string name="eq_create_error">Couldn’t create the preset.</string>
     <string name="eq_retry">Retry</string>
-    <string name="eq_no_phone_id">Assignments are unavailable on this phone. Global settings are used.</string>
+    <string name="eq_legacy_mode">Couldn\'t identify this phone. Assignments are shared across the account.</string>
+    <string name="eq_legacy_scope">This assignment is saved to the account without linking it to a specific phone.</string>
     <string name="equalizer_preset_rename">Rename preset</string>
     <string name="equalizer_preset_delete">Delete preset</string>
     <string name="equalizer_preset_delete_confirm">Delete preset «%1$s»?</string>

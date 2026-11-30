@@ -802,11 +802,13 @@
     <string name="eq_assignment_saved">Привязка обновлена.</string>
     <string name="eq_loading">Загрузка…</string>
     <string name="eq_save_error">Не удалось сохранить привязку.</string>
-    <string name="eq_load_error">Не удалось загрузить привязки.</string>
+    <string name="eq_load_error">Не удалось загрузить привязки. Можно повторить загрузку или назначить пресет выходу ниже.</string>
+    <string name="eq_no_assignments">Привязок пока нет. Нажмите на выход или тип выхода ниже и выберите пресет.</string>
     <string name="eq_preset_load_error">Не удалось загрузить пресеты.</string>
     <string name="eq_create_error">Не удалось создать пресет.</string>
     <string name="eq_retry">Повторить</string>
-    <string name="eq_no_phone_id">Привязки на этом телефоне недоступны. Используются глобальные настройки.</string>
+    <string name="eq_legacy_mode">Не удалось определить телефон. Привязки общие для аккаунта.</string>
+    <string name="eq_legacy_scope">Эта привязка сохраняется для аккаунта без привязки к конкретному телефону.</string>
     <string name="equalizer_preset_rename">Переименовать пресет</string>
     <string name="equalizer_preset_delete">Удалить пресет</string>
     <string name="equalizer_preset_delete_confirm">Удалить пресет «%1$s»?</string>

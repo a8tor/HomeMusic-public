@@ -73,7 +73,7 @@ class EqualizerManagerTest {
     private fun bands(gain: Float) = EqualizerManager.BAND_FREQUENCIES_HZ.map { EqBand(it, gain) }
 
     private fun binding(route: OutputRoute, preset: EqPreset): Pair<String, EqRoutePreset> {
-        val key = codec.scoped(route)!!
+        val key = codec.bindingKey(route)
         return key to EqRoutePreset(key, null, preset.id, preset.name)
     }
 

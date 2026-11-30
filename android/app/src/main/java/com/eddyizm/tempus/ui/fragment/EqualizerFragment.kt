@@ -308,13 +308,17 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         val codec = sync?.routeKeys
         val loading = sync == null || sync.loadingRoutes || (sync.loadingPresets && sync.presets.isEmpty())
         if (sync != null && !signedIn) note(R.string.eq_sign_in)
-        else if (signedIn && codec?.phoneId == null) note(R.string.eq_no_phone_id)
         if (loading) note(R.string.eq_loading)
         if (sync?.routeLoadFailed == true || sync?.presetLoadFailed == true) {
             if (sync.routeLoadFailed) note(R.string.eq_load_error)
             if (sync.presetLoadFailed) note(R.string.eq_preset_load_error)
             action("retry-load", R.string.eq_retry, sync::retryLoads)
         }
+        if (signedIn && !loading && !sync.routeLoadFailed &&
+            bindings.keys.none { codec?.localPart(it)?.let(OutputRoute::fromKey) != null }) {
+            note(R.string.eq_no_assignments)
+        }
+        if (signedIn && codec?.phoneId == null) note(R.string.eq_legacy_mode)
         if (sync?.failedRoute != null) {
             note(R.string.eq_save_error)
             action("retry-save", R.string.eq_retry, sync::retryRouteMutation)
@@ -342,11 +346,11 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
             return getString(R.string.eq_numbered_device, title, categoryName(route.category), number)
         }
         fun row(route: OutputRoute, status: Int? = null) {
-            val key = codec?.scoped(route)
+            val key = codec?.bindingKey(route)
             val title = named(route)
             val binding = bindings[key]
             val own = binding?.let { rule -> sync?.presets?.firstOrNull { it.id == rule.presetId }?.name }
-            val fallback = if (route.deviceKey != null) bindings[codec?.scoped(route.copy(deviceKey = null))]
+            val fallback = if (route.deviceKey != null) bindings[codec?.bindingKey(route.copy(deviceKey = null))]
                 ?.let { rule -> sync?.presets?.firstOrNull { it.id == rule.presetId }?.name } else null
             val pending = key != null && sync?.isRoutePending(key) == true
             val summary = when {
@@ -356,7 +360,9 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
                 else -> getString(R.string.eq_global)
             }
             val headline = status?.let { getString(R.string.eq_row, title, getString(it)) } ?: title
-            val scope = if (route.deviceKey == null && route.category != "speaker") getString(R.string.eq_scope) else null
+            val scope = if (codec?.phoneId != null && route.deviceKey == null && route.category != "speaker") {
+                getString(R.string.eq_scope)
+            } else null
             val inherited = fallback?.takeIf { !pending && own == null }?.let { getString(R.string.eq_by_type, it) }
             val text = listOfNotNull(headline, summary, inherited, scope).joinToString("\n")
             val tap = if (signedIn && key != null && !pending && !loading) {
@@ -383,15 +389,15 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
             note(R.string.eq_types, heading = true)
             typeRules.forEach { row(OutputRoute(it, null, null)) }
         }
-        if (!canRead && signedIn && codec?.phoneId != null) {
+        if (!canRead && signedIn) {
             note(R.string.eq_bt_hint)
             action("bluetooth-permission", R.string.equalizer_route_bluetooth_permission) {
                 bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
             }
         }
-        if (signedIn) {
+        if (signedIn && codec?.phoneId != null) {
             val legacy = bindings.values.mapNotNull { binding ->
-                val target = codec?.copyTarget(binding.routeKey, canRead) ?: return@mapNotNull null
+                val target = codec.copyTarget(binding.routeKey, canRead) ?: return@mapNotNull null
                 val route = OutputRoute.fromKey(binding.routeKey)?.copy(label = binding.routeLabel) ?: return@mapNotNull null
                 if (!sync.isRoutePending(target) && bindings[target]?.presetId == binding.presetId) return@mapNotNull null
                 Triple(binding, target, route)
@@ -482,7 +488,10 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
                 setOnClickListener { if (valid(target)) action() }
             })
         }
-        if (target.route.deviceKey == null && target.route.category != "speaker") message(R.string.eq_scope)
+        when {
+            sync.routeKeys.phoneId == null -> message(R.string.eq_legacy_scope)
+            target.route.deviceKey == null && target.route.category != "speaker" -> message(R.string.eq_scope)
+        }
         when {
             sync.presets.isNotEmpty() -> sync.presets.forEach { preset ->
                 body.addView(RadioButton(context).apply {

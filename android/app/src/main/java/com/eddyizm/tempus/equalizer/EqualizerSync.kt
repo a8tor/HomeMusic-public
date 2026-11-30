@@ -9,6 +9,7 @@ import com.eddyizm.tempus.App
 import com.eddyizm.tempus.homemusic.CatalogFavorites
 import com.eddyizm.tempus.homemusic.HubClient
 import com.eddyizm.tempus.homemusic.HubConfig
+import com.eddyizm.tempus.homemusic.HubException
 import com.eddyizm.tempus.util.Preferences
 import com.google.gson.annotations.SerializedName
 import java.util.concurrent.Executors
@@ -143,7 +144,13 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         routeLoadFailed = false
         onChanged()
         val codec = routeKeys
-        request("load route presets", { runCatching { repository.loadRoutePresets(it, codec) } }) { result ->
+        request("load route presets", { account ->
+            runCatching { repository.loadRoutePresets(account, codec) }.onFailure { failure ->
+                val reason = (failure as? HubException)?.code?.takeIf { it > 0 }?.let { "HTTP $it" }
+                    ?: failure.javaClass.simpleName
+                Log.w(TAG, "EQ route load failed ($reason)")
+            }
+        }) { result ->
             loadingRoutes = false
             routeLoadFailed = result.isFailure
             result.onSuccess { confirmedRoutes = it }
