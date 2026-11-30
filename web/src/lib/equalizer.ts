@@ -23,7 +23,10 @@ export function subscribeEqSettings(listener: () => void) {
 
 function publish(next: EqSettings) {
   settings = next;
-  if (graph) updateGains(graph.filters);
+  if (graph) {
+    updateGains(graph.filters);
+    updateRoute(graph);
+  }
   for (const listener of listeners) listener();
 }
 
@@ -163,16 +166,46 @@ export async function removeEqPreset(id: number) {
 }
 
 // One context and filter chain for the page player. A media element can be bound only once.
+type Binding = {
+  source: MediaElementAudioSourceNode;
+  events: AbortController;
+  route?: AudioNode;
+  bypass: boolean;
+  waiting: boolean;
+  timer?: number;
+  position?: number;
+  sampledAt?: number;
+  advancingMs: number;
+  playbackEpoch: number;
+  watchdogLogged: boolean;
+};
+type NativeFallback = (element: HTMLAudioElement) => void;
 type AudioGraph = {
   context: AudioContext;
   filters: BiquadFilterNode[];
-  output: BiquadFilterNode;
+  output: GainNode;
   element: HTMLAudioElement | null;
-  source: MediaElementAudioSourceNode | null;
+  binding: Binding | null;
+  fallback: NativeFallback;
+  waking: boolean;
+  resumeLogged: boolean;
 };
 let graph: AudioGraph | null = null;
 let graphUnavailable = false;
 const attemptedSources = new WeakSet<HTMLAudioElement>();
+const RECOVERY_TAG = '[hm-audio-recovery]';
+const WATCHDOG_MS = 1000;
+const SILENCE_MS = 4000;
+const RESUME_TIMEOUT_MS = 1500;
+
+function updateRoute({ binding, context, filters, output }: AudioGraph) {
+  if (!binding) return;
+  const next = binding.bypass ? context.destination : settings.enabled ? filters[0] : output;
+  if (binding.route === next) return;
+  binding.source.connect(next);
+  if (binding.route) binding.source.disconnect(binding.route);
+  binding.route = next;
+}
 
 function updateGains(filters: BiquadFilterNode[]) {
   filters.forEach((filter, i) => {
@@ -186,12 +219,166 @@ export function isSameOriginAudioUrl(url: string): boolean {
   catch { return false; }
 }
 
-function wake(context: AudioContext) {
-  if (context.state !== 'running' && context.state !== 'closed') void context.resume().catch(() => undefined);
+const active = (a: HTMLAudioElement) => !a.paused && !a.ended;
+const flowing = (a: HTMLAudioElement, b: Binding) => active(a) && !a.seeking && !a.error && !b.waiting
+  && a.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+
+async function resumeContext(context: AudioContext) {
+  if (context.state === 'running') return;
+  if (context.state === 'closed') throw new Error('AudioContext is closed');
+  let timer: number | undefined;
+  try {
+    await Promise.race([
+      context.resume(),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error('AudioContext.resume() timed out')), RESUME_TIMEOUT_MS);
+      }),
+    ]);
+    if (String(context.state) !== 'running') throw new Error(`AudioContext.resume() left state ${context.state}`);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function wake(current: AudioGraph, reason: string) {
+  const { context, element, binding } = current;
+  if (!element || !active(element) || context.state === 'running' || current.waking) return;
+  const epoch = binding?.playbackEpoch;
+  const isCurrent = () => graph === current && current.element === element && current.binding === binding
+    && binding?.playbackEpoch === epoch;
+  const canRollback = () => binding && isCurrent() && flowing(element, binding);
+  current.waking = true;
+  try {
+    if (reason === 'watchdog' && binding) {
+      binding.bypass = true;
+      updateRoute(current);
+    }
+    await resumeContext(context);
+    if (reason === 'watchdog' && isCurrent()) {
+      console.debug(RECOVERY_TAG, 'Direct route restored', { reason, state: context.state, position: element.currentTime });
+    }
+  } catch (error) {
+    if (!isCurrent()) return;
+    if (!current.resumeLogged) {
+      current.resumeLogged = true;
+      console.warn(RECOVERY_TAG, 'Resume failed', { reason, state: context.state, position: element.currentTime, error });
+    }
+    if (!binding || !canRollback()) return;
+    try {
+      // A: a true source → destination route, independent of any optional processor.
+      if (reason === 'watchdog') throw error; // Already tried resume on this route.
+      binding.bypass = true;
+      updateRoute(current);
+      await resumeContext(context);
+      if (isCurrent()) console.debug(RECOVERY_TAG, 'Direct route restored', { reason, state: context.state, position: element.currentTime });
+    } catch (fallbackError) {
+      if (canRollback()) retireGraph(current, element, reason, fallbackError);
+    }
+  } finally {
+    current.waking = false;
+    if (isCurrent() && String(context.state) === 'running') {
+      current.resumeLogged = false;
+      // Keep a successful bypass for this stream. A new stream can try processing again.
+      if (!binding) attachAudioGraph(element, current.fallback);
+    }
+  }
+}
+
+function retireGraph(current: AudioGraph, element: HTMLAudioElement, reason: string, error: unknown) {
+  const { context } = current;
+  console.warn(RECOVERY_TAG, 'Switching to native output', { reason, state: context.state, position: element.currentTime, error });
+  // B: disconnecting the old source cannot restore native output. Do not bind its replacement.
+  graphUnavailable = true;
+  releaseAudioGraph(element);
+  graph = null;
+  if (context.state !== 'closed') void context.close().catch(() => undefined);
+  current.fallback(element);
+}
+
+function resetWatchdogSample(b: Binding) {
+  b.position = b.sampledAt = undefined;
+  b.advancingMs = 0;
+}
+
+function stopWatchdog(b: Binding) {
+  window.clearInterval(b.timer);
+  b.timer = undefined;
+  resetWatchdogSample(b);
+}
+
+/** Invalidate an in-flight recovery before changing the source (even when its URL is reused). */
+export function audioGraphStreamChanging(element: HTMLAudioElement) {
+  const current = graph;
+  const b = current?.element === element ? current.binding : null;
+  if (!current || !b) return;
+  b.playbackEpoch++;
+  b.waiting = true;
+  stopWatchdog(b);
+  if (b.bypass && current.context.state === 'running') {
+    b.bypass = false;
+    updateRoute(current);
+  }
+}
+
+function watchPlayback(current: AudioGraph, a: HTMLAudioElement, b: Binding) {
+  const { signal } = b.events;
+  const start = () => {
+    if (!flowing(a, b) || b.timer !== undefined) return;
+    b.position = a.currentTime;
+    b.sampledAt = performance.now();
+    b.timer = window.setInterval(() => {
+      if (!flowing(a, b)) {
+        resetWatchdogSample(b);
+        if (!active(a)) stopWatchdog(b);
+        return;
+      }
+      const position = a.currentTime;
+      const now = performance.now();
+      const advanced = b.position !== undefined && position > b.position;
+      const elapsed = now - (b.sampledAt ?? now);
+      b.position = position;
+      b.sampledAt = now;
+      if (!advanced || current.context.state === 'running') {
+        b.advancingMs = 0;
+        return;
+      }
+      // Do not count time when this callback could not observe playback (e.g. a frozen tab).
+      b.advancingMs += Math.min(elapsed, WATCHDOG_MS);
+      if (b.advancingMs >= SILENCE_MS && !current.waking) {
+        if (!b.watchdogLogged) {
+          b.watchdogLogged = true;
+          console.warn(RECOVERY_TAG, 'Watchdog: media advances while context is not running', {
+            state: current.context.state, position, advancingMs: b.advancingMs, readyState: a.readyState,
+          });
+        }
+        b.advancingMs = 0;
+        void wake(current, 'watchdog');
+      }
+    }, WATCHDOG_MS);
+  };
+  a.addEventListener('playing', () => {
+    b.waiting = false;
+    start();
+  }, { signal });
+  a.addEventListener('waiting', () => { b.waiting = true; stopWatchdog(b); }, { signal });
+  a.addEventListener('seeking', () => resetWatchdogSample(b), { signal });
+  a.addEventListener('seeked', start, { signal });
+  for (const event of ['pause', 'ended', 'emptied', 'error']) {
+    a.addEventListener(event, () => {
+      if (event === 'pause' && active(a)) return; // queued before a newer play()
+      stopWatchdog(b);
+    }, { signal });
+  }
+  start();
+}
+
+/** Page lifecycle must not create a new context or wake a paused player. */
+export function wakeAudioGraph(reason: 'visibilitychange' | 'pageshow') {
+  if (graph) void wake(graph, reason);
 }
 
 /** Call from the player's play path to unlock Web Audio in the user's gesture. The element still plays directly. */
-export function prepareAudioGraph(element: HTMLAudioElement) {
+export function prepareAudioGraph(element: HTMLAudioElement, fallback: NativeFallback) {
   if (!STANDALONE || graphUnavailable || typeof AudioContext === 'undefined' || !isSameOriginAudioUrl(element.src)) return;
   if (!graph) {
     if (navigator.userActivation?.hasBeenActive === false) return;
@@ -208,14 +395,25 @@ export function prepareAudioGraph(element: HTMLAudioElement) {
       });
       updateGains(filters);
       for (let i = 1; i < filters.length; i++) filters[i - 1].connect(filters[i]);
-      const output = filters[filters.length - 1];
+      const output = c.createGain();
+      filters[filters.length - 1].connect(output);
       output.connect(c.destination);
-      graph = { context: c, filters, output, element, source: null };
+      const current: AudioGraph = { context: c, filters, output, element, binding: null, fallback, waking: false, resumeLogged: false };
+      graph = current;
       c.addEventListener('statechange', () => {
-        const a = graph?.element;
-        if (!a || a.paused || a.ended) return;
-        if (c.state === 'running' && a.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) attachAudioGraph(a);
-        else if (graph?.source) wake(c);
+        if (graph !== current) return;
+        const a = current.element;
+        const state = String(c.state); // Safari also reports "interrupted".
+        if (state === 'running') {
+          current.resumeLogged = false;
+          if (current.binding) {
+            current.binding.watchdogLogged = false;
+            resetWatchdogSample(current.binding);
+          }
+          if (a && !current.binding) attachAudioGraph(a, current.fallback);
+        } else if (current.binding && (state === 'suspended' || state === 'interrupted' || state === 'closed')) {
+          void wake(current, 'statechange');
+        }
       });
     } catch (error) {
       if (context) void context.close().catch(() => undefined);
@@ -224,42 +422,59 @@ export function prepareAudioGraph(element: HTMLAudioElement) {
       return;
     }
   }
-  if (graph.source && graph.element !== element) return;
+  if (graph.binding && graph.element !== element) return;
   graph.element = element;
-  wake(graph.context);
+  void wake(graph, 'play');
 }
 
 /** Taking over audio output is irreversible for this element, so only do it for a playing local source. */
-export function attachAudioGraph(element: HTMLAudioElement) {
-  if (element.paused || element.ended || !isSameOriginAudioUrl(element.src)) return;
-  prepareAudioGraph(element);
-  if (!graph || graph.context.state !== 'running' || graph.source || attemptedSources.has(element)
-    || element.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !isSameOriginAudioUrl(element.currentSrc)) return;
+export function attachAudioGraph(element: HTMLAudioElement, fallback: NativeFallback) {
+  if (!active(element) || !isSameOriginAudioUrl(element.src)) return;
+  prepareAudioGraph(element, fallback);
+  if (!graph || graph.context.state !== 'running' || graph.binding || attemptedSources.has(element)
+    || element.readyState < HTMLMediaElement.HAVE_FUTURE_DATA || !isSameOriginAudioUrl(element.currentSrc)) return;
   attemptedSources.add(element);
   try {
     const source = graph.context.createMediaElementSource(element);
-    graph.source = source;
-    source.connect(graph.filters[0]);
+    const binding: Binding = {
+      source, events: new AbortController(), bypass: false, waiting: false,
+      advancingMs: 0, playbackEpoch: 0, watchdogLogged: false,
+    };
+    graph.binding = binding;
+    updateRoute(graph);
+    watchPlayback(graph, element, binding);
   } catch (error) {
-    // If the element was already taken over before a connection error, give it an output path.
-    graph.source?.connect(graph.context.destination);
-    console.warn('Equalizer audio input is unavailable', error);
+    console.warn(RECOVERY_TAG, 'Could not attach audio input', error);
+    if (graph.binding) {
+      try {
+        graph.binding.bypass = true;
+        updateRoute(graph);
+        watchPlayback(graph, element, graph.binding);
+      } catch (routeError) {
+        retireGraph(graph, element, 'attach', routeError);
+      }
+    }
   }
 }
 
-export const usesAudioGraph = (element: HTMLAudioElement) => graph?.element === element && !!graph.source;
+export const usesAudioGraph = (element: HTMLAudioElement) => graph?.element === element && !!graph.binding;
 
-/** Release a retired media element. The context and filters will be reused by the next local source. */
+/** Release only a retired element; disconnect() does not restore native output. */
 export function releaseAudioGraph(element: HTMLAudioElement) {
   if (graph?.element !== element) return;
-  graph.source?.disconnect();
-  graph.source = null;
+  const { binding } = graph;
+  if (binding) {
+    stopWatchdog(binding);
+    binding.events.abort();
+    binding.source.disconnect();
+  }
+  graph.binding = null;
   graph.element = null;
 }
 
-/** Wave may insert an analyser after the filters while this element is playing. */
-export function playingAudioGraph(element?: HTMLAudioElement): Pick<AudioGraph, 'context' | 'output'> | null {
-  if (!graph?.source || !graph.element || (element && graph.element !== element) || graph.element.paused
-    || graph.element.ended || graph.context.state !== 'running') return null;
-  return graph;
+/** Wave taps this node; it must never change the route from the source to the speakers. */
+export function playingAudioGraph(element?: HTMLAudioElement): { context: AudioContext; tap: AudioNode } | null {
+  if (!graph?.binding || !graph.element || (element && graph.element !== element) || !active(graph.element)
+    || graph.context.state !== 'running') return null;
+  return { context: graph.context, tap: graph.binding.bypass ? graph.binding.source : graph.output };
 }

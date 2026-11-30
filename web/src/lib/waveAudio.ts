@@ -15,48 +15,51 @@ export function loudnessEnabled(): boolean {
 
 let loudness: {
   context: AudioContext;
-  output: AudioNode;
+  tap: AudioNode;
   analyser: AnalyserNode;
   buf: Float32Array<ArrayBuffer>;
 } | null = null;
-let unavailable = false;
+let failedContext: AudioContext | null = null;
+
+function detachLoudness() {
+  if (!loudness) return;
+  const { tap, analyser } = loudness;
+  loudness = null;
+  try { tap.disconnect(analyser); } catch { /* the player already released this source */ }
+}
 
 /** The player handles source binding and resuming on play, playing and statechange. */
 export function attachLoudness(a: HTMLAudioElement) {
-  if (loudness || unavailable || !loudnessEnabled() || !isSameOriginAudioUrl(a.currentSrc || a.src)) return;
+  if (!loudnessEnabled() || !isSameOriginAudioUrl(a.currentSrc || a.src)) return;
   const graph = playingAudioGraph(a);
-  if (!graph) return;
-  const { context, output } = graph;
+  if (!graph || graph.context === failedContext) return;
+  const { context, tap } = graph;
+  if (loudness?.tap === tap) return;
+  detachLoudness();
   let analyser: AnalyserNode | undefined;
   try {
     analyser = context.createAnalyser();
     analyser.fftSize = 1024;
     analyser.smoothingTimeConstant = 0;
     const buf = new Float32Array(analyser.fftSize);
-    analyser.connect(context.destination);
-    output.connect(analyser);
-    output.disconnect(context.destination);
-    loudness = { context, output, analyser, buf };
+    // An AnalyserNode works with its output unconnected; it is never in the speaker route.
+    tap.connect(analyser);
+    loudness = { context, tap, analyser, buf };
   } catch (error) {
-    // Leave the direct route from the filters intact if the optional analyser fails.
-    analyser?.disconnect();
-    unavailable = true;
-    console.warn('Wave loudness is unavailable', error);
+    failedContext = context;
+    console.warn('[hm-audio-recovery] Wave analyser unavailable', { state: context.state, error });
   }
 }
 
 /** Instantaneous RMS of what plays, 0..1 (0 when not connected). The caller smooths it. */
 export function readRms(): number {
   if (!loudness) return 0;
-  const { context, output, analyser, buf } = loudness;
-  if (!loudnessEnabled()) {
-    output.connect(context.destination);
-    output.disconnect(analyser);
-    analyser.disconnect();
-    loudness = null;
+  const { context, tap, analyser, buf } = loudness;
+  if (!loudnessEnabled() || context.state === 'closed') {
+    detachLoudness();
     return 0;
   }
-  if (!playingAudioGraph()) return 0;
+  if (playingAudioGraph()?.tap !== tap) return 0;
   analyser.getFloatTimeDomainData(buf);
   let sum = 0;
   for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];

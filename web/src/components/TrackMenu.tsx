@@ -4,8 +4,7 @@ import { createPortal } from 'react-dom';
 import { api } from '../api/client';
 import { setDisliked, useDisliked, type DislikeTarget } from '../lib/dislikes';
 import { STANDALONE } from '../lib/embedded';
-import { attachAudioGraph } from '../lib/equalizer';
-import { addToQueue, listenAudio, next, playNext, stopListening, useListen, type ListenTrack } from '../lib/listen';
+import { addToQueue, attachListenAudioGraph, next, playNext, stopListening, useListen, type ListenTrack } from '../lib/listen';
 import { canPlayAll } from '../lib/player';
 import { enc, navigate } from '../lib/router';
 import { useSession } from '../lib/session';
@@ -50,8 +49,7 @@ export function TrackMenuButton({ track, extra, className, inPlayer }: { track: 
   const [panel, setPanel] = useState<'menu' | 'equalizer' | null>(null);
   const close = useCallback(() => setPanel(null), []);
   const openEqualizer = () => {
-    const audio = listenAudio();
-    if (audio) attachAudioGraph(audio);
+    attachListenAudioGraph();
     setPanel('equalizer');
   };
   return (

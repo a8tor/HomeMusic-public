@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { ApiError, api, errorMessage, isAbort, listenStreamUrl } from '../api/client';
 import type { LaunchOrigin, ListenOut } from '../api/types';
 import { startDownload } from './actions';
-import { attachAudioGraph, isSameOriginAudioUrl, prepareAudioGraph, releaseAudioGraph, restoreEqualizer, usesAudioGraph } from './equalizer';
+import { attachAudioGraph, audioGraphStreamChanging, isSameOriginAudioUrl, prepareAudioGraph, releaseAudioGraph, restoreEqualizer, usesAudioGraph, wakeAudioGraph } from './equalizer';
 import { hubEvents } from './events';
 import { NATIVE_PLAYING_EVENT, canPlayAll, pauseNative, webPlayerShown } from './player';
 import { listeningAccount, newEventId, newLaunch, playEvent, routeContext, type Launch } from './plays';
@@ -152,9 +152,41 @@ export function useListen<T>(select: (s: ListenState) => T): T {
 
 let audio: HTMLAudioElement | null = null;
 let audioEvents: AbortController | null = null;
+let playGeneration = 0;
+const audioLogWindows = new Map<string, { since: number; count: number }>();
+
+function audioLog(level: 'debug' | 'warn', event: string, details: Record<string, unknown> = {}) {
+  const now = performance.now();
+  let bucket = audioLogWindows.get(event);
+  if (!bucket || now - bucket.since >= 1000) {
+    bucket = { since: now, count: 0 };
+    audioLogWindows.set(event, bucket);
+  }
+  if (bucket.count >= 6) return;
+  bucket.count++;
+  console[level]('[hm-listen]', event, { at: new Date().toISOString(), ref: state.track?.ref ?? null, phase: state.phase, ...details });
+}
+
+function logAudioUrl(url?: string) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url, location.href);
+    if (parsed.origin !== location.origin) return '[external audio URL]';
+    if (parsed.pathname !== '/api/listen/stream') return '[other same-origin audio URL]';
+    return `${parsed.origin}${parsed.pathname}`; // ref/retry are logged separately; omit the whole query.
+  } catch { return '[invalid audio URL]'; }
+}
+
+function mediaErrorSnapshot(error: MediaError | null) {
+  if (!error) return null;
+  return { code: error.code, message: error.message.replace(/\b(?:https?|blob|data):\S+/gi, '[URL]') };
+}
 
 /** The page player's `<audio>` (null until the first track): `lib/waveAudio.ts` reads its loudness. */
 export const listenAudio = (): HTMLAudioElement | null => audio;
+export function attachListenAudioGraph() {
+  if (audio) attachAudioGraph(audio, restoreNativeOutput);
+}
 let pendingSeek = 0;
 let resolving: AbortController | null = null;
 let streamRetry: { ref: string; count: number } = { ref: '', count: 0 };
@@ -262,8 +294,10 @@ window.addEventListener('pagehide', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') persistListening(true);
+  else if (document.visibilityState === 'visible') wakeAudioGraph('visibilitychange');
 });
 window.addEventListener('pageshow', (event) => {
+  wakeAudioGraph('pageshow');
   if (!event.persisted) return;
   prefetchPageHidden = false;
   syncPrefetch();
@@ -319,6 +353,11 @@ function el(): HTMLAudioElement {
   audioEvents = new AbortController();
   const { signal } = audioEvents;
   const on = (type: keyof HTMLMediaElementEventMap, fn: () => void) => a.addEventListener(type, fn, { signal });
+  for (const event of ['play', 'playing', 'pause', 'waiting', 'loadedmetadata', 'ended'] as const) {
+    on(event, () => audioLog('debug', `media:${event}`, {
+      attempt: playGeneration, currentTime: a.currentTime, paused: a.paused, readyState: a.readyState,
+    }));
+  }
   const sync = () =>
     set({ position: pendingSeek || a.currentTime, duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : state.duration });
   on('loadedmetadata', () => {
@@ -335,10 +374,11 @@ function el(): HTMLAudioElement {
   on('durationchange', sync);
   on('play', () => {
     pauseNative();
-    prepareAudioGraph(a);
+    prepareAudioGraph(a, restoreNativeOutput);
   });
   on('playing', () => {
-    attachAudioGraph(a);
+    attachAudioGraph(a, restoreNativeOutput);
+    if (audio !== a) return;
     set({ phase: 'playing', error: null });
     measurePrefetchPlayback(a);
     refreshInfo();
@@ -360,6 +400,8 @@ function el(): HTMLAudioElement {
   });
   // Pauses from outside (audio focus, lock screen); switching tracks also fires one, during 'resolving'.
   on('pause', () => {
+    if (!a.paused) return; // A queued pause event must not undo a newer play().
+    playGeneration++;
     suspendClock();
     if (!a.ended && (state.phase === 'playing' || state.phase === 'loading')) set({ phase: 'paused' });
   });
@@ -374,11 +416,17 @@ function el(): HTMLAudioElement {
   on('error', () => {
     const track = state.track;
     if (!a.getAttribute('src') || !track) return;
-    const code = a.error?.code;
+    const error = mediaErrorSnapshot(a.error);
+    const code = error?.code;
+    audioLog('warn', 'media:error', {
+      code, message: error?.message, retry: streamRetry.count,
+      element: { phase: state.phase, currentTime: a.currentTime, paused: a.paused, readyState: a.readyState,
+        networkState: a.networkState, error, volume: a.volume, muted: a.muted },
+    });
     if (code === 2 && streamRetry.ref === track.ref && streamRetry.count < STREAM_RETRIES) {
       streamRetry.count++;
       set({ phase: 'loading', error: null });
-      play(loadStream(a, track.ref, streamRetry.count, resolving));
+      play(loadStream(a, track.ref, streamRetry.count, resolving, 'retry'), 'retry');
       return;
     }
     reportEnd(false, true);
@@ -386,22 +434,73 @@ function el(): HTMLAudioElement {
     set({ phase: 'error', error: message });
   });
   // the app's player started: one player on screen, so this one closes (the app shows its own again)
-  window.addEventListener(NATIVE_PLAYING_EVENT, stopListening);
+  window.addEventListener(NATIVE_PLAYING_EVENT, () => stopListeningInternal('native-playing'), { signal });
   audio = a;
   return a;
 }
 
-function play(a: HTMLAudioElement) {
-  // NotAllowedError (no user gesture): wait for the play button; AbortError: a newer track or a pause won.
-  a.play().catch((e: unknown) => {
-    if (audio === a && (e as Error)?.name === 'NotAllowedError') set({ phase: 'paused' });
+/** Replace an element that Web Audio has taken over irreversibly. Keep the track and its open play. */
+function replaceAudio(a: HTMLAudioElement, url: string): HTMLAudioElement {
+  const { volume, muted, defaultPlaybackRate, playbackRate } = a;
+  playGeneration++;
+  audioEvents?.abort();
+  releaseAudioGraph(a);
+  a.pause();
+  a.removeAttribute('src');
+  a.load();
+  audio = null;
+  const next = el();
+  next.volume = volume;
+  next.muted = muted;
+  next.defaultPlaybackRate = defaultPlaybackRate;
+  next.src = url;
+  next.playbackRate = playbackRate;
+  return next;
+}
+
+function restoreNativeOutput(a: HTMLAudioElement) {
+  if (audio !== a || !state.track || a.paused || a.ended || !a.src) return;
+  const position = a.currentTime;
+  audioLog('debug', 'replaceAudio', { reason: 'native-output', position, oldUrl: logAudioUrl(a.src), newUrl: logAudioUrl(a.src) });
+  pendingSeek = position;
+  prefetchSample = null;
+  if (played?.started) { accrue(played); played.anchor = null; }
+  const next = replaceAudio(a, a.src);
+  set({ phase: 'loading', position });
+  if (audio === next && state.phase === 'loading') play(next, 'native-output');
+}
+
+function play(a: HTMLAudioElement, reason: 'start' | 'retry' | 'resume' | 'native-output') {
+  const attempt = ++playGeneration;
+  const ref = state.track?.ref ?? null;
+  const stale = () => audio !== a || playGeneration !== attempt;
+  audioLog('debug', 'play:call', { attempt, ref, reason });
+  void a.play().then(() => {
+    audioLog('debug', 'play:resolved', { attempt, ref, reason, stale: stale() });
+  }, (e: unknown) => {
+    const name = (e as Error | undefined)?.name ?? 'UnknownError';
+    const obsolete = stale();
+    if (name === 'AbortError') {
+      audioLog('debug', 'play:aborted', { attempt, ref, reason, name, stale: obsolete });
+      if (!obsolete && (state.phase === 'loading' || state.phase === 'resolving')) set({ phase: 'paused' });
+      return;
+    }
+    audioLog('warn', 'play:rejected', { attempt, ref, reason, name, stale: obsolete });
+    if (obsolete) return;
+    if (name === 'NotAllowedError') set({ phase: 'paused' });
+    else if (state.phase !== 'error') set({ phase: 'error', error: 'Не удалось запустить воспроизведение. Нажмите «Повторить»' });
   });
-  prepareAudioGraph(a);
+  prepareAudioGraph(a, restoreNativeOutput);
 }
 
 /** `auto`: reached by the previous track ending; a track that can't be played is then skipped. */
 function start(queue: readonly ListenTrack[], index: number, auto = false, position = 0, autoplay = true) {
   const track = queue[index];
+  const oldRef = state.track?.ref ?? null;
+  const oldUrl = logAudioUrl(audio?.src);
+  const reason = !autoplay ? 'restore-paused' : auto ? 'auto-advance' : 'requested';
+  const previousPhase = state.phase;
+  audioLog('debug', 'start', { ref: track.ref, oldRef, oldUrl, newUrl: logAudioUrl(listenStreamUrl(track.ref)), reason, index, position });
   reportEnd();
   // a recommendation of the smart shuffle reports under its session, the playlist's own songs under their list
   played = { ref: track.ref, context: track.rec ? `smart:${track.rec.session}` : listContext, launch: listLaunch, started: false, playbackId: newEventId(), listenedMs: 0, anchor: null, account: listeningAccount() };
@@ -414,8 +513,11 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   prefetchPlayedS = 0;
   prefetchPlayback++;
   set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, position, duration: track.duration_s ?? 0 });
-  const a = loadStream(el(), track.ref, 0, ctl);
-  if (autoplay) play(a);
+  const a = loadStream(el(), track.ref, 0, ctl, reason);
+  if (oldRef !== track.ref) {
+    audioLog('debug', 'track:change', { oldRef, oldUrl, newUrl: logAudioUrl(a.src), reason, previousPhase });
+  }
+  if (autoplay) play(a, 'start');
   else a.load();
   mediaSession(track);
   resolveListen(track.ref, ctl.signal).then(
@@ -433,29 +535,23 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
       }
       if (auto && e instanceof ApiError && e.status === 404 && hasNext(state)) return void start(state.queue, state.index + 1, true);
       set({ phase: 'error', error: errorMessage(e) });
+      playGeneration++;
       audio?.pause();
     },
   );
 }
 
-function loadStream(a: HTMLAudioElement, ref: string, retry: number, ctl: AbortController | null): HTMLAudioElement {
+function loadStream(a: HTMLAudioElement, ref: string, retry: number, ctl: AbortController | null, reason: string): HTMLAudioElement {
   const wave = onWave();
-  const url = listenStreamUrl(ref, retry, prefetchPolicy().mobile, wave);
+  const { mobile } = prefetchPolicy();
+  const url = listenStreamUrl(ref, retry, mobile, wave);
+  playGeneration++;
+  audioGraphStreamChanging(a);
+  audioLog('debug', 'loadStream', { ref, retry, reason, mobile, full: wave, oldUrl: logAudioUrl(a.src), newUrl: logAudioUrl(url) });
   if (usesAudioGraph(a) && !isSameOriginAudioUrl(url)) {
     // A MediaElementAudioSourceNode takes over permanently. Use a fresh element for direct playback.
-    const { muted, defaultPlaybackRate, playbackRate } = a;
     if (retry && !pendingSeek) pendingSeek = state.position;
-    audioEvents?.abort();
-    releaseAudioGraph(a);
-    a.pause();
-    a.removeAttribute('src');
-    a.load();
-    audio = null;
-    a = el();
-    a.muted = muted;
-    a.defaultPlaybackRate = defaultPlaybackRate;
-    a.src = url;
-    a.playbackRate = playbackRate;
+    a = replaceAudio(a, url);
   } else {
     a.src = url;
   }
@@ -476,8 +572,10 @@ function skipWaveTrack(ctl: AbortController, preview: boolean) {
   if (resolving !== ctl || ctl.signal.aborted || !track || !onWave()) return;
   ctl.abort();
   reportEnd(false, true);
+  playGeneration++;
   pendingSeek = 0;
   if (audio) {
+    audioGraphStreamChanging(audio);
     audio.pause();
     audio.removeAttribute('src');
     audio.load();
@@ -1172,11 +1270,12 @@ function resume() {
   if (state.phase === 'error') return start(state.queue, state.index);
   if (state.phase === 'ended') return start(state.queue, state.index);
   set({ phase: state.info || state.position ? 'loading' : 'resolving' });
-  play(a);
+  play(a, 'resume');
 }
 
 export function pause() {
   if (!audio || !state.track || state.phase === 'error' || state.phase === 'ended') return;
+  playGeneration++;
   audio.pause();
   set({ phase: 'paused' });
 }
@@ -1198,13 +1297,16 @@ export function seek(seconds: number) {
 }
 
 /** Stops and hides the player. */
-export function stopListening() {
+function stopListeningInternal(reason: 'requested' | 'native-playing') {
+  audioLog('debug', 'stopListening', { reason, oldUrl: logAudioUrl(audio?.src), newUrl: null });
+  playGeneration++;
   reportEnd();
   resolving?.abort();
   resolving = null;
   clearPrefetch();
   pendingSeek = 0;
   if (audio) {
+    audioGraphStreamChanging(audio);
     audio.pause();
     audio.removeAttribute('src');
     audio.load();
@@ -1213,6 +1315,10 @@ export function stopListening() {
   smartHooks?.end();
   set({ track: null, queue: [], index: 0, info: null, error: null, phase: 'paused', position: 0, duration: 0, smart: false });
   if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
+}
+
+export function stopListening() {
+  stopListeningInternal('requested');
 }
 
 /** Queues one catalog track (the Hub downloads the file that was listened to, if any). */
