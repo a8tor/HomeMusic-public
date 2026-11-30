@@ -1,8 +1,8 @@
 {
-    "versionCode":  100120,
-    "versionName":  "1.0.12",
-    "notes":  "Исправлено падение при назначении пресета эквалайзера на Bluetooth-устройство. Приложение теперь корректно определяет телефон, поэтому привязки пресетов к устройствам сохраняются отдельно для каждого телефона.",
-    "file":  "app-homemusic-release-1.0.12.apk",
-    "size":  15084313,
-    "sha256":  "1ed97ee64250a69fe505ec6740952e81774e8ae800777bb04679cf1e6e0dfbd3"
+    "versionCode":  100130,
+    "versionName":  "1.0.13",
+    "notes":  "",
+    "file":  "app-homemusic-release-1.0.13.apk",
+    "size":  15087397,
+    "sha256":  "68a4009f13eb5cbb8a406892421245b7d47f9a6edefd2ac8ad0d52020cc73c7e"
 }
