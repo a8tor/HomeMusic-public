@@ -108,7 +108,6 @@ object Preferences {
     private const val DEFAULT_HOME_SORT_PLAYLISTS_SORT_ORDER = Constants.PLAYLIST_ORDER_BY_NAME
     private const val EQUALIZER_ENABLED = "equalizer_enabled"
     private const val EQUALIZER_BAND_LEVELS = "equalizer_band_levels"
-    private const val EQUALIZER_LAST_ROUTE_KEY = "equalizer_last_route_key"
     private const val MINI_SHUFFLE_BUTTON_VISIBILITY = "mini_shuffle_button_visibility"
     private const val CUSTOM_COMMAND_FIRST_BUTTON = "custom_command_first_button"
     private const val CUSTOM_COMMAND_SECOND_BUTTON = "custom_command_second_button"
@@ -1071,16 +1070,6 @@ object Preferences {
     @JvmStatic
     fun isEqualizerEnabled(): Boolean {
         return App.getInstance().preferences.getBoolean(EQUALIZER_ENABLED, false)
-    }
-
-    @JvmStatic
-    fun getEqualizerLastRouteKey(): String? {
-        return App.getInstance().preferences.getString(EQUALIZER_LAST_ROUTE_KEY, null)
-    }
-
-    @JvmStatic
-    fun setEqualizerLastRouteKey(routeKey: String?) {
-        App.getInstance().preferences.edit().putString(EQUALIZER_LAST_ROUTE_KEY, routeKey).apply()
     }
 
     @JvmStatic

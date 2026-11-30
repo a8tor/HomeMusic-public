@@ -33,15 +33,17 @@ internal data class EqRoutePreset(
     @SerializedName("preset_name") val presetName: String
 ) {
     fun validated(): EqRoutePreset {
-        require(ROUTE_KEY.matches(routeKey) && presetId > 0 && presetName.isNotBlank())
+        require(validRouteKey(routeKey) && presetId > 0 && presetName.isNotBlank())
         require(routeLabel == null || (routeLabel.isNotBlank() && routeLabel.length <= 128))
         return copy(routeKey = normalizeRouteKey(routeKey))
     }
 }
 
 internal data class EqRoutePresetList(@SerializedName("items") val items: List<EqRoutePreset>) {
-    fun validated(): Map<String, EqRoutePreset> = buildMap {
+    fun validated(keep: (String) -> Boolean): Map<String, EqRoutePreset> = buildMap {
         for (item in items) {
+            val key = item.routeKey
+            if (validRouteKey(key) && !keep(normalizeRouteKey(key))) continue
             val validated = item.validated()
             require(put(validated.routeKey, validated) == null)
         }

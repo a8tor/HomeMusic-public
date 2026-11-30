@@ -26,6 +26,23 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
     private val main = Handler(Looper.getMainLooper())
     private val repository = EqualizerRepository()
     private var account: String? = null
+    val routeKeys by lazy { RouteKeyCodec.from(App.getInstance()) }
+    var loadingRoutes = false
+        private set
+    var routeLoadFailed = false
+        private set
+    var presetLoadFailed = false
+        private set
+    var loadingPresets = false
+        private set
+    var failedRoute: String? = null
+        private set
+    var routeWriteVersion = 0L
+        private set
+    private var retryMutation: (() -> Unit)? = null
+    fun isRoutePending(key: String) = key in pendingRoutes
+    val appliedRoutes: Map<String, EqRoutePreset>
+        get() = if (isCurrentSession(generation)) confirmedRoutes else emptyMap()
     private var cache: Cache? = null
     private var confirmedRoutes = emptyMap<String, EqRoutePreset>()
     private val pendingRoutes = mutableMapOf<String, RouteMutation>()
@@ -45,9 +62,9 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         }
     }
 
-    val presets: List<EqPreset> get() = cache?.presets.orEmpty()
-    val activePresetId: Long? get() = cache?.settings?.activePresetId
-    val canManagePresets: Boolean get() = account != null
+    val presets: List<EqPreset> get() = if (canManagePresets) cache?.presets.orEmpty() else emptyList()
+    val activePresetId: Long? get() = cache?.settings?.activePresetId?.takeIf { canManagePresets }
+    val canManagePresets: Boolean get() = isCurrentSession(generation)
     val sessionToken: Long get() = generation
 
     fun isCurrentSession(token: Long): Boolean =
@@ -76,69 +93,139 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         account = current
         generation++
         pendingRoutes.clear()
+        failedRoute = null
+        retryMutation = null
+        routeLoadFailed = false
+        presetLoadFailed = false
+        loadingRoutes = current != null
+        loadingPresets = current != null
         confirmedRoutes = current?.let(::readRouteCache).orEmpty()
         routePresets = confirmedRoutes
         cache = current?.let { key ->
             readCache(key) ?: Cache(emptyList(), EqSettings(Preferences.isEqualizerEnabled(),
                 EqualizerManager.BAND_FREQUENCIES_HZ.map { EqBand(it, 0f) }, null))
         }
-        manager.useSettings(cache?.settings)
+        manager.useSettings(cache?.settings, apply = false)
+        onChanged()
+        if (current == null) return
+        loadPresets()
+        loadRoutes()
+    }
+
+    fun retryLoads() {
+        if (!isCurrentSession(generation)) return
+        if (presetLoadFailed && !loadingPresets) loadPresets()
+        if (routeLoadFailed && !loadingRoutes) loadRoutes()
+    }
+
+    private fun loadPresets() {
+        loadingPresets = true
+        presetLoadFailed = false
         onChanged()
         val curveAtLoad = curveRevision
         val enabledAtLoad = enabledRevision
-        request("load", repository::load) { (presets, settings) ->
-            val local = checkNotNull(cache).settings
-            val loaded = if (curveRevision == curveAtLoad) settings else local
-            val merged = loaded.copy(enabled = if (enabledRevision == enabledAtLoad) settings.enabled else local.enabled)
-            manager.useSettings(merged)
-            store(Cache(presets, merged))
-        }
-        request("load route presets", repository::loadRoutePresets) {
-            confirmedRoutes = it
-            storeRoutes()
+        request("load", { runCatching { repository.load(it) } }) { result ->
+            loadingPresets = false
+            presetLoadFailed = result.isFailure
+            result.onSuccess { (presets, settings) ->
+                val local = checkNotNull(cache).settings
+                val loaded = if (curveRevision == curveAtLoad) settings else local
+                val merged = loaded.copy(enabled = if (enabledRevision == enabledAtLoad) settings.enabled else local.enabled)
+                manager.useSettings(merged, apply = false)
+                store(Cache(presets, merged), notify = false)
+            }
+            onChanged()
         }
     }
+
+    private fun loadRoutes() {
+        loadingRoutes = true
+        routeLoadFailed = false
+        onChanged()
+        val codec = routeKeys
+        request("load route presets", { runCatching { repository.loadRoutePresets(it, codec) } }) { result ->
+            loadingRoutes = false
+            routeLoadFailed = result.isFailure
+            result.onSuccess { confirmedRoutes = it }
+            storeRoutes(persist = result.isSuccess)
+        }
+    }
+
+    private fun routeCacheKey(account: String) = "$ROUTE_CACHE_KEY_PREFIX${routeKeys.phoneId.orEmpty()}:$account"
 
     private fun readRouteCache(key: String): Map<String, EqRoutePreset> = runCatching {
-        val json = App.getInstance().preferences.getString("$ROUTE_CACHE_KEY_PREFIX$key", null)
+        val prefs = App.getInstance().preferences
+        val scoped = prefs.getString(routeCacheKey(key), null)
+        val json = scoped ?: prefs.getString("$LEGACY_ROUTE_CACHE_KEY_PREFIX$key", null)
             ?: return@runCatching emptyMap()
-        requireNotNull(HubClient.gson.fromJson(json, EqRoutePresetList::class.java)).validated()
+        requireNotNull(HubClient.gson.fromJson(json, EqRoutePresetList::class.java)).validated {
+            routeKeys.visible(it) && (scoped != null || !it.startsWith("v2:"))
+        }
     }.onFailure { Log.w(TAG, "Cannot read EQ route cache", it) }.getOrDefault(emptyMap())
 
-    fun setRoutePreset(routeKey: String, presetId: Long, routeLabel: String?) {
-        if (!isCurrentSession(generation) || !ROUTE_KEY.matches(routeKey) || presetId <= 0) return
-        val preset = presets.firstOrNull { it.id == presetId } ?: return
-        val key = normalizeRouteKey(routeKey)
-        val label = routeLabel?.take(128)?.takeIf { it.isNotBlank() }
-        val optimistic = EqRoutePreset(key, label, presetId, preset.name)
-        mutateRoute(key, optimistic) { repository.putRoutePreset(it, key, EqRoutePresetUpdate(presetId, label)) }
+    fun copyLegacy(legacyKey: String) {
+        val codec = routeKeys
+        val target = codec.copyTarget(legacyKey, OutputRoute.canReadBluetoothAddress(App.getInstance())) ?: return
+        if (!editable(target) || target in confirmedRoutes) return
+        val source = confirmedRoutes[legacyKey] ?: return
+        val optimistic = source.copy(routeKey = target)
+        mutateRoute(target, optimistic, { copyLegacy(legacyKey) }) { account ->
+            repository.copyRoutePreset(account, codec, target, EqRoutePresetUpdate(source.presetId, source.routeLabel))
+        }
     }
 
-    fun deleteRoutePreset(routeKey: String) {
-        if (!isCurrentSession(generation) || !ROUTE_KEY.matches(routeKey)) return
-        val key = normalizeRouteKey(routeKey)
-        mutateRoute(key, null) {
+    private fun editable(key: String): Boolean {
+        if (!isCurrentSession(generation) || loadingRoutes || key in pendingRoutes) return false
+        val route = routeKeys.localPart(key)?.let(OutputRoute::fromKey) ?: return false
+        return route.deviceKey == null || OutputRoute.canReadBluetoothAddress(App.getInstance())
+    }
+
+    fun setRoutePreset(key: String, presetId: Long, routeLabel: String?) {
+        writeRoute(key, presetId, routeLabel) { setRoutePreset(key, presetId, routeLabel) }
+    }
+
+    private fun writeRoute(key: String, presetId: Long, routeLabel: String?, retry: () -> Unit) {
+        if (!editable(key)) return
+        val preset = presets.firstOrNull { it.id == presetId } ?: return
+        val label = routeLabel?.take(128)?.takeIf { it.isNotBlank() }
+        if (confirmedRoutes[key]?.let { it.presetId == presetId && it.routeLabel == label } == true) return
+        val optimistic = EqRoutePreset(key, label, presetId, preset.name)
+        mutateRoute(key, optimistic, retry) { repository.putRoutePreset(it, key, EqRoutePresetUpdate(presetId, label)) }
+    }
+
+    fun deleteRoutePreset(key: String) {
+        if (!editable(key) || key !in confirmedRoutes) return
+        mutateRoute(key, null, { deleteRoutePreset(key) }) {
             repository.deleteRoutePreset(it, key)
             null
         }
     }
 
-    private fun mutateRoute(key: String, optimistic: EqRoutePreset?, call: (String) -> EqRoutePreset?) {
+    fun retryRouteMutation() { retryMutation?.invoke() }
+
+    private fun mutateRoute(key: String, optimistic: EqRoutePreset?, retry: () -> Unit, call: (String) -> EqRoutePreset?) {
         val mutation = RouteMutation(optimistic)
+        failedRoute = null
+        retryMutation = null
         pendingRoutes[key] = mutation
-        storeRoutes()
+        storeRoutes(persist = false)
         request("update route preset", { account ->
-            runCatching { call(account) }.onFailure { Log.w(TAG, "EQ route mutation failed", it) }
+            runCatching { call(account) }.onFailure { Log.w(TAG, "EQ route mutation failed (${it.javaClass.simpleName})") }
         }) { result ->
             result.onSuccess { remote ->
                 confirmedRoutes = if (remote == null) confirmedRoutes - key else confirmedRoutes + (key to remote)
             }
+            result.onFailure {
+                failedRoute = key
+                retryMutation = retry
+            }
             if (pendingRoutes[key] === mutation) pendingRoutes.remove(key)
-            storeRoutes()
+            routeWriteVersion++
+            storeRoutes(persist = result.isSuccess)
         }
     }
 
-    private fun storeRoutes() {
+    private fun storeRoutes(persist: Boolean) {
         val key = account ?: return
         if (key != CatalogFavorites.currentAccount()) return
         routePresets = confirmedRoutes.toMutableMap().apply {
@@ -147,8 +234,8 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
                 if (value == null) remove(route) else put(route, value)
             }
         }
-        App.getInstance().preferences.edit().putString("$ROUTE_CACHE_KEY_PREFIX$key",
-            HubClient.gson.toJson(EqRoutePresetList(routePresets.values.toList()))).apply()
+        if (persist) App.getInstance().preferences.edit().putString(routeCacheKey(key),
+            HubClient.gson.toJson(EqRoutePresetList(confirmedRoutes.values.toList()))).apply()
         onChanged()
     }
 
@@ -216,7 +303,7 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
     }
 
     fun applyPreset(id: Long) {
-        if (!manager.isAvailable) return
+        if (!canManagePresets || !manager.isAvailable) return
         val local = cache ?: return
         val preset = presets.firstOrNull { it.id == id } ?: return
         main.removeCallbacks(flush)
@@ -237,9 +324,13 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         }
     }
 
-    fun createPreset(name: String) {
+    fun createPreset(name: String, completed: (Boolean) -> Unit = {}) {
+        if (!canManagePresets) return
         val bands = manager.captureBands()
-        request("create preset", { repository.createPreset(it, name, bands) }, ::upsertPreset)
+        request("create preset", { runCatching { repository.createPreset(it, name, bands) } }) { result ->
+            result.onSuccess(::upsertPreset)
+            completed(result.isSuccess)
+        }
     }
 
     fun renamePreset(id: Long, name: String) =
@@ -284,7 +375,8 @@ internal class EqualizerSync(val manager: EqualizerManager, private val onChange
         const val TAG = "EqualizerSync"
         // The unversioned 1.0.6 cache may contain obfuscated field names; never read it.
         const val CACHE_KEY_PREFIX = "equalizer_hub_cache_v1:"
-        const val ROUTE_CACHE_KEY_PREFIX = "equalizer_route_cache_v1:"
+        const val LEGACY_ROUTE_CACHE_KEY_PREFIX = "equalizer_route_cache_v1:"
+        const val ROUTE_CACHE_KEY_PREFIX = "equalizer_route_cache_v2:"
         val ACCOUNT_KEYS = setOf("server", "user", "password", "homemusic_selected_music_server",
             HubConfig.PREF_HUB_URL, HubConfig.PREF_HUB_LOCAL_URL)
         // Process-scoped: a write from a closing service precedes the next service's load.

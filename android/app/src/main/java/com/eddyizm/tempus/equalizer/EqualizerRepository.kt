@@ -52,15 +52,27 @@ internal class EqualizerRepository {
         Unit
     }
 
-    fun loadRoutePresets(account: String) = session(account) { api ->
-        api.routePresets().body().validated()
+    fun loadRoutePresets(account: String, codec: RouteKeyCodec) = session(account) { api ->
+        readRoutePresets(api, codec)
     }
 
+    fun copyRoutePreset(account: String, codec: RouteKeyCodec, key: String, update: EqRoutePresetUpdate) =
+        session(account) { api ->
+            // Do not replace an assignment added since the device screen last loaded.
+            readRoutePresets(api, codec)[key] ?: storeRoutePreset(api, key, update)
+        }
+
+    private fun readRoutePresets(api: EqualizerApi, codec: RouteKeyCodec) =
+        api.routePresets(codec.phoneId).body().validated(codec::visible)
+
     fun putRoutePreset(account: String, routeKey: String, update: EqRoutePresetUpdate) = session(account) { api ->
+        storeRoutePreset(api, routeKey, update)
+    }
+
+    private fun storeRoutePreset(api: EqualizerApi, routeKey: String, update: EqRoutePresetUpdate) =
         api.putRoutePreset(routeKey, update).body().validated().also {
             require(it.routeKey == routeKey && it.presetId == update.presetId)
         }
-    }
 
     fun deleteRoutePreset(account: String, routeKey: String) = session(account) { api ->
         api.deleteRoutePreset(routeKey).checkedBody()

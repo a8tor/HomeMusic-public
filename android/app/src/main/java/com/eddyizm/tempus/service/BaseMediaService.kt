@@ -5,6 +5,9 @@ import android.app.PendingIntent.FLAG_IMMUTABLE
 import android.app.PendingIntent.FLAG_UPDATE_CURRENT
 import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.ConnectivityManager
 import android.net.Network
@@ -43,9 +46,11 @@ import com.eddyizm.tempus.homemusic.HomeTraffic
 import com.eddyizm.tempus.homemusic.QueueLoading
 import com.eddyizm.tempus.homemusic.HubSmart
 import com.eddyizm.tempus.homemusic.HubWave
+import com.eddyizm.tempus.equalizer.AndroidRouteIo
 import com.eddyizm.tempus.equalizer.EqualizerManager
 import com.eddyizm.tempus.equalizer.EqualizerSync
 import com.eddyizm.tempus.equalizer.OutputRoute
+import com.eddyizm.tempus.equalizer.OutputState
 import com.eddyizm.tempus.equalizer.RouteWatcher
 import androidx.mediarouter.media.MediaRouter
 import com.eddyizm.tempus.repository.QueueRepository
@@ -96,7 +101,13 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
     private val routeHandler = Handler(Looper.getMainLooper())
     private var routeWatcher: RouteWatcher? = null
     private var playbackAudioTrack: AudioTrack? = null
-    private var outputRoute: OutputRoute? = null
+    private var localPlayerSelected = true
+    private var outputState = OutputState()
+    private var registeredAudioManager: AudioManager? = null
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = refreshEqualizerRoute()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = refreshEqualizerRoute()
+    }
     private val widgetUpdateHandler = Handler(Looper.getMainLooper())
     private var widgetUpdateScheduled = false
     // Set in onDestroy. restorePlayerFromQueue maps the saved queue on a background thread and
@@ -575,6 +586,9 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (::exoplayer.isInitialized && player === exoplayer && !serviceDestroyed) {
+                    watchPlaybackTrack(exoplayer.audioSessionId)
+                }
                 Log.d(TAG, "onIsPlayingChanged " + player.currentMediaItemIndex)
                 if (!isPlaying) {
                     MediaManager.setResumePoint(
@@ -687,7 +701,7 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
 
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 if (serviceDestroyed) return
-                observeAudioRoute(audioSessionId)
+                watchPlaybackTrack(audioSessionId)
                 attachEqualizer(audioSessionId)
             }
         })
@@ -752,6 +766,15 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
             newPlayer.prepare()
         }
         mediaLibrarySession.player = newPlayer
+        localPlayerSelected = newPlayer === exoplayer
+        if (routeWatcher != null) {
+            watchPlaybackTrack(exoplayer.audioSessionId)
+            if (localPlayerSelected) attachEqualizer(exoplayer.audioSessionId)
+            else {
+                equalizerManager.release()
+                notifyEqualizerUpdated()
+            }
+        }
         (sessionCallback as? BaseSessionCallback)?.handlePlayerChanged(oldPlayer, newPlayer)
     }
 
@@ -819,14 +842,7 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
         super.onCreate()
 
         playerInitHook()
-        outputRoute = runCatching {
-            Preferences.getEqualizerLastRouteKey()?.let(OutputRoute::fromKey)?.let {
-                if (it.category == "bluetooth" && !OutputRoute.canReadBluetoothAddress(this)) {
-                    it.copy(deviceKey = null)
-                } else it
-            }
-        }.onFailure { Log.w(TAG, "Cannot restore EQ route", it) }.getOrNull()
-        observeAudioRoute(exoplayer.audioSessionId)
+        startEqualizerRouteObserver()
         equalizerSync.start()
         initializeEqualizer()
         initializeNetworkListener()
@@ -839,18 +855,24 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
+        routeHandler.removeCallbacksAndMessages(null)
+        try {
+            registeredAudioManager?.unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot unregister audio device callback", e)
+        }
+        registeredAudioManager = null
+        routeWatcher?.release()
+        routeWatcher = null
+        playbackAudioTrack = null
         QueuePreloader.cancel()
         HubPlays.release(mediaLibrarySession.player)
         QueueAhead.release()
-        serviceDestroyed = true
         // Process scoped, so it outlives the service unless it is cleared here.
         MediaServiceExtensionRegistry.handler = null
         FavoriteRegistry.onChange = null
         releaseNetworkCallback()
-        routeHandler.removeCallbacksAndMessages(null)
-        routeWatcher?.release()
-        routeWatcher = null
-        playbackAudioTrack = null
         equalizerSync.close()
         equalizerManager.release()
         ReplayGainUtil.release()
@@ -908,36 +930,68 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
     fun reloadEqualizer() = attachEqualizer(exoplayer.audioSessionId)
 
     private fun attachEqualizer(audioSessionId: Int) {
-        applyEqualizerRoute()
-        equalizerManager.attach(audioSessionId)
+        if (!localPlayerSelected) return
+        try {
+            applyEqualizerRoute(apply = false)
+            equalizerManager.attach(audioSessionId)
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot attach EQ effect", e)
+        }
         notifyEqualizerUpdated()
     }
 
-    private fun applyEqualizerRoute() {
+    private fun applyEqualizerRoute(apply: Boolean = true) {
         try {
-            equalizerManager.applyOutputRoute(outputRoute, equalizerSync.routePresets, equalizerSync.presets)
+            val route = outputState.selected?.let {
+                if (it.deviceKey != null && !OutputRoute.canReadBluetoothAddress(this)) it.copy(deviceKey = null) else it
+            }
+            equalizerManager.applyOutputRoute(route, equalizerSync.routeKeys,
+                equalizerSync.appliedRoutes, equalizerSync.presets, apply)
         } catch (e: Exception) {
             Log.w(TAG, "Cannot apply EQ route preset", e)
         }
     }
 
-    private fun observeAudioRoute(audioSessionId: Int) {
-        routeWatcher?.release()
-        routeWatcher = RouteWatcher(this) { route ->
-            if (!serviceDestroyed) {
-                outputRoute = route
-                runCatching { Preferences.setEqualizerLastRouteKey(route?.routeKey) }
-                    .onFailure { Log.w(TAG, "Cannot save EQ route", it) }
-                applyEqualizerRoute()
-                notifyEqualizerUpdated()
+    private fun startEqualizerRouteObserver() {
+        if (android.os.Build.VERSION.SDK_INT < 28) return
+        try {
+            val audio = getSystemService(AudioManager::class.java) ?: return
+            val routeIo = AndroidRouteIo(this, audio, routeHandler, AudioAttributes.DEFAULT.audioAttributesV21.audioAttributes)
+            routeWatcher = RouteWatcher(routeIo) { state ->
+                if (!serviceDestroyed) {
+                    val changed = state.selected?.routeKey != outputState.selected?.routeKey
+                    outputState = state
+                    if (changed) applyEqualizerRoute()
+                    notifyEqualizerUpdated()
+                }
             }
+            try {
+                audio.registerAudioDeviceCallback(audioDeviceCallback, routeHandler)
+                registeredAudioManager = audio
+            } catch (e: Exception) {
+                Log.w(TAG, "Cannot register audio device callback", e)
+            }
+            watchPlaybackTrack(exoplayer.audioSessionId)
+            refreshEqualizerRoute()
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot start EQ route observer", e)
         }
-        watchPlaybackTrack(audioSessionId)
+    }
+
+    private fun refreshEqualizerRoute() {
+        if (serviceDestroyed) return
+        try {
+            routeWatcher?.refresh()
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot refresh EQ route", e)
+        }
     }
 
     private fun watchPlaybackTrack(audioSessionId: Int) {
         try {
-            routeWatcher?.watch(playbackAudioTrack?.takeIf { it.audioSessionId == audioSessionId })
+            val playing = localPlayerSelected && exoplayer.isPlaying
+            routeWatcher?.watch(playbackAudioTrack?.takeIf { it.audioSessionId == audioSessionId },
+                playing, !localPlayerSelected)
         } catch (e: Exception) {
             Log.w(TAG, "Cannot observe playback AudioTrack", e)
         }
@@ -945,15 +999,22 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
 
     // Media3 creates and replaces AudioTracks on its playback thread; the EQ and watcher live on main.
     private fun onPlaybackTrack(track: AudioTrack, playing: Boolean) {
+        if (serviceDestroyed || android.os.Build.VERSION.SDK_INT < 28) return
         routeHandler.post {
             if (serviceDestroyed) return@post
             if (playing) {
+                val newTrack = playbackAudioTrack !== track
                 playbackAudioTrack = track
-                watchPlaybackTrack(exoplayer.audioSessionId)
-                routeWatcher?.refresh()
+                val sessionId = exoplayer.audioSessionId
+                watchPlaybackTrack(sessionId)
+                if (localPlayerSelected && newTrack && !equalizerManager.isAvailable && sessionId > 0) {
+                    // The effect may have been rejected before the track for this session existed.
+                    attachEqualizer(sessionId)
+                }
+                refreshEqualizerRoute()
             } else if (playbackAudioTrack === track) {
                 playbackAudioTrack = null
-                routeWatcher?.watch(null)
+                watchPlaybackTrack(exoplayer.audioSessionId)
             }
         }
     }
@@ -1228,6 +1289,11 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
                                 onPlaybackTrack(track, playing = true)
                             }
 
+                            override fun pause() {
+                                super.pause()
+                                onPlaybackTrack(track, playing = false)
+                            }
+
                             override fun release() {
                                 onPlaybackTrack(track, playing = false)
                                 super.release()
@@ -1287,8 +1353,8 @@ open class BaseMediaService : MediaLibraryService(), MediaManager.QueueTarget {
 
     inner class LocalBinder : Binder() {
         internal fun getEqualizerSync(): EqualizerSync = equalizerSync
-        internal fun getEqualizerOutputRoute(): OutputRoute? = outputRoute
-        internal fun refreshEqualizerOutputRoute() { routeWatcher?.refresh() }
+        internal fun getEqualizerOutputState(): OutputState = outputState
+        internal fun refreshEqualizerOutputRoute() = this@BaseMediaService.refreshEqualizerRoute()
 
         fun getPlayer(): ExoPlayer {
             return exoplayer

@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.text.InputFilter
 import android.text.InputType
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -20,14 +21,19 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.SeekBar
+import android.widget.ScrollView
+import android.widget.Toast
 import android.widget.Switch
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.media3.common.util.UnstableApi
 import com.eddyizm.tempus.R
 import com.eddyizm.tempus.equalizer.EqPreset
+import com.eddyizm.tempus.equalizer.OutputState
 import com.eddyizm.tempus.equalizer.EqualizerManager
 import com.eddyizm.tempus.equalizer.EqualizerSync
 import com.eddyizm.tempus.equalizer.OutputRoute
@@ -36,6 +42,8 @@ import com.eddyizm.tempus.service.MediaService
 import com.eddyizm.tempus.ui.activity.MainActivity
 import com.eddyizm.tempus.util.Preferences
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.tabs.TabLayout
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.text.NumberFormat
 import kotlin.math.roundToInt
@@ -44,16 +52,29 @@ import kotlin.math.roundToInt
 class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
     private var equalizerBinder: BaseMediaService.LocalBinder? = null
     private var equalizerSync: EqualizerSync? = null
-    private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) equalizerBinder?.refreshEqualizerOutputRoute()
+    private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        equalizerBinder?.refreshEqualizerOutputRoute()
+        if (view != null) refreshControls()
     }
     private var renderedPresets: List<EqPreset>? = null
     private val presetButtons = mutableMapOf<Long, RadioButton>()
     private lateinit var presetsContainer: LinearLayout
     private lateinit var savePresetButton: Button
-    private lateinit var routePresetsButton: Button
+    private data class Target(val key: String, val route: OutputRoute, val title: String,
+                              val sync: EqualizerSync, val token: Long)
+    private data class DeviceItem(val id: String, val text: String, val actionLabel: String? = null,
+                                  val heading: Boolean = false, val action: (() -> Unit)? = null)
+    private val rows = mutableMapOf<String, TextView>()
+    private var sheet: BottomSheetDialog? = null
+    private var selectedTarget: Target? = null
+    private var draftTarget: Target? = null
+    private lateinit var tabs: TabLayout
+    private lateinit var sound: View
+    private lateinit var devices: LinearLayout
+    private lateinit var overrideMessage: TextView
+    private var tabIndex = 0
+    private var seenRouteWrite = 0L
     private var serviceBound = false
-    private var showUnavailable = false
     private lateinit var eqSwitch: Switch
     private lateinit var resetButton: Button
     private lateinit var unavailableMessage: TextView
@@ -72,16 +93,14 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
             val binder = service as BaseMediaService.LocalBinder
             equalizerBinder = binder
-            equalizerSync = binder.getEqualizerSync()
+            equalizerSync = binder.getEqualizerSync().also { seenRouteWrite = it.routeWriteVersion }
             binder.refreshEqualizerOutputRoute()
-            showUnavailable = true
             refreshControls()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
             equalizerBinder = null
             equalizerSync = null
-            showUnavailable = true
             refreshControls()
         }
     }
@@ -96,7 +115,12 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         val intent = Intent(requireContext(), MediaService::class.java)
             .setAction(BaseMediaService.ACTION_BIND_EQUALIZER)
         serviceBound = requireActivity().bindService(intent, connection, Context.BIND_AUTO_CREATE)
-        showUnavailable = !serviceBound
+        refreshControls()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        equalizerBinder?.refreshEqualizerOutputRoute()
         refreshControls()
     }
 
@@ -106,6 +130,8 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         serviceBound = false
         equalizerBinder = null
         equalizerSync = null
+        sheet?.dismiss()
+        draftTarget = null
         (requireActivity() as MainActivity).setBottomSheetVisibility(true)
         super.onStop()
     }
@@ -120,17 +146,30 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         resetButton = view.findViewById(R.id.equalizer_reset_button)
         presetsContainer = view.findViewById(R.id.eq_presets_container)
         savePresetButton = view.findViewById(R.id.equalizer_save_preset_button)
-        routePresetsButton = view.findViewById(R.id.equalizer_route_presets_button)
-        routePresetsButton.setOnClickListener { showRoutePresets() }
+        sound = view.findViewById(R.id.eq_sound)
+        devices = view.findViewById(R.id.eq_devices)
+        overrideMessage = view.findViewById(R.id.eq_override)
+        unavailableMessage = view.findViewById(R.id.eq_status)
+        tabs = view.findViewById(R.id.eq_tabs)
+        tabs.addTab(tabs.newTab().setText(R.string.eq_sound))
+        tabs.addTab(tabs.newTab().setText(R.string.eq_devices))
+        tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab) {
+                tabIndex = tab.position
+                updateTab()
+                view.findViewById<ScrollView>(R.id.eq_scroll_view).scrollTo(0, 0)
+            }
+            override fun onTabUnselected(tab: TabLayout.Tab) = Unit
+            override fun onTabReselected(tab: TabLayout.Tab) = Unit
+        })
+        tabIndex = savedInstanceState?.getInt(SELECTED_TAB) ?: tabIndex
+        tabs.getTabAt(tabIndex)?.select()
+        updateTab()
         savePresetButton.setOnClickListener {
             val sync = equalizerSync ?: return@setOnClickListener
-            promptName(sync) { name -> sync.createPreset(name) }
+            promptName(sync) { name -> createPreset(sync, name) }
         }
         val container = view.findViewById<LinearLayout>(R.id.eq_bands_container)
-        unavailableMessage = TextView(requireContext(), null, 0, R.style.BodyMedium).apply {
-            setPadding(0, 0, 0, dp(16))
-        }
-        container.addView(unavailableMessage)
         EqualizerManager.BAND_FREQUENCIES_HZ.forEach { frequency ->
             addBandSlider(container, frequency)
         }
@@ -141,7 +180,19 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         refreshControls()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt(SELECTED_TAB, tabIndex)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun updateTab() {
+        sound.isVisible = tabIndex == 0
+        devices.isVisible = tabIndex == 1
+    }
+
     override fun onDestroyView() {
+        sheet?.dismiss()
+        rows.clear()
         bandSeekBars.clear()
         presetButtons.clear()
         renderedPresets = null
@@ -155,14 +206,22 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         val enabled = manager?.isEnabled ?: Preferences.isEqualizerEnabled()
         val gains = manager?.getBandGains() ?: EqualizerManager.readBandGains()
         val oldAndroid = Build.VERSION.SDK_INT < Build.VERSION_CODES.P
-        unavailableMessage.setText(
-            if (oldAndroid) R.string.equalizer_unavailable_android_version else R.string.equalizer_unavailable_device
-        )
-        unavailableMessage.visibility = if (oldAndroid || (showUnavailable && !available)) View.VISIBLE else View.GONE
+        val state = equalizerBinder?.getEqualizerOutputState() ?: OutputState()
+        val status = when {
+            oldAndroid -> R.string.eq_old_android
+            manager?.effectFailed == true -> R.string.eq_effect_error
+            !enabled -> R.string.eq_off
+            else -> null
+        }
+        unavailableMessage.isVisible = status != null
+        status?.let(unavailableMessage::setText)
+        val override = manager?.outputPreset?.takeIf { enabled && available && state.confirmed }
+        overrideMessage.isVisible = override != null
+        if (override != null) overrideMessage.text = getString(R.string.eq_override, override.name)
 
         eqSwitch.setOnCheckedChangeListener(null)
         eqSwitch.isChecked = enabled
-        eqSwitch.isEnabled = available
+        eqSwitch.isEnabled = manager != null && !oldAndroid && !manager.effectFailed
         eqSwitch.setOnCheckedChangeListener { _, checked ->
             sync?.setEnabled(checked)
             refreshControls()
@@ -173,12 +232,19 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
             slider.progress = toProgress(gains[index])
         }
         refreshPresets(sync, available)
+        selectedTarget?.let { if (!valid(it)) sheet?.dismiss() }
+        draftTarget?.let { if (!valid(it)) draftTarget = null }
+        refreshDevices(sync, state)
+        if (sync != null && sync.routeWriteVersion != seenRouteWrite) {
+            seenRouteWrite = sync.routeWriteVersion
+            val message = if (sync.failedRoute == null) R.string.eq_assignment_saved else R.string.eq_save_error
+            Toast.makeText(requireContext(), message, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun refreshPresets(sync: EqualizerSync?, available: Boolean) {
         val canManage = sync?.canManagePresets == true
         savePresetButton.visibility = if (canManage) View.VISIBLE else View.GONE
-        routePresetsButton.visibility = if (canManage && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) View.VISIBLE else View.GONE
         val presets = sync?.presets.orEmpty()
         if (renderedPresets != presets) {
             renderedPresets = presets
@@ -209,57 +275,273 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
         }
     }
 
-    private fun showRoutePresets() {
-        val sync = equalizerSync ?: return
-        val token = sync.sessionToken
-        val current = equalizerBinder?.getEqualizerOutputRoute()
-        val routes = linkedMapOf(
-            "speaker" to getString(R.string.equalizer_route_speaker),
-            "wired" to getString(R.string.equalizer_route_wired),
-            "bluetooth" to getString(R.string.equalizer_route_bluetooth),
-            "usb" to getString(R.string.equalizer_route_usb)
-        )
-        val canReadAddress = OutputRoute.canReadBluetoothAddress(requireContext())
-        sync.routePresets.values.forEach {
-            if (it.routeKey !in routes && (canReadAddress || !it.routeKey.startsWith("bluetooth:"))) {
-                routes[it.routeKey] = it.routeLabel ?: it.routeKey
-            }
-        }
-        if (current?.deviceKey != null && canReadAddress) routes[current.routeKey] = current.label ?: current.routeKey
-        val keys = routes.keys.toList()
-        val labels = routes.map { (key, label) ->
-            val binding = sync.routePresets[key]
-            val presetName = binding?.let { sync.presets.firstOrNull { preset -> preset.id == it.presetId }?.name ?: it.presetName }
-            if (presetName != null) getString(R.string.equalizer_route_binding_summary, label, presetName) else label
-        }.toMutableList()
-        if (!canReadAddress) labels += getString(R.string.equalizer_route_bluetooth_permission)
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.equalizer_route_presets)
-            .setNegativeButton(android.R.string.cancel, null)
-            .setItems(labels.toTypedArray()) { _, index ->
-                if (equalizerSync !== sync || !sync.isCurrentSession(token)) return@setItems
-                if (index == keys.size) bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
-                else {
-                    val key = keys[index]
-                    editRoutePreset(sync, key, routes.getValue(key), current?.takeIf { it.routeKey == key && it.deviceKey != null }?.label)
-                }
-            }.show()
+    private fun categoryName(category: String) = getString(when (category) {
+        "wired" -> R.string.equalizer_route_wired
+        "bluetooth" -> R.string.equalizer_route_bluetooth
+        "usb" -> R.string.equalizer_route_usb
+        else -> R.string.equalizer_route_speaker
+    })
+
+    private fun safeLabel(label: String?): String? = label?.trim()?.takeIf {
+        it.isNotEmpty() && !it.startsWith("v2:", ignoreCase = true) && !ADDRESS_LABEL.containsMatchIn(it)
     }
 
-    private fun editRoutePreset(sync: EqualizerSync, key: String, title: String, label: String?) {
-        val token = sync.sessionToken
-        val presets = sync.presets
-        val current = sync.routePresets[key]
-        val options = listOf(getString(R.string.equalizer_route_remove)) + presets.map { it.name }
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle(title)
-            .setNegativeButton(android.R.string.cancel, null)
-            .setItems(options.toTypedArray()) { _, index ->
-                if (equalizerSync !== sync || !sync.isCurrentSession(token)) return@setItems
-                if (index == 0) {
-                    if (current != null) sync.deleteRoutePreset(key)
-                } else sync.setRoutePreset(key, presets[index - 1].id, label ?: current?.routeLabel)
-            }.show()
+    private fun routeTitle(route: OutputRoute): String = when {
+        route.category == "speaker" -> categoryName(route.category)
+        else -> safeLabel(route.label) ?: if (route.deviceKey != null) getString(R.string.eq_bt_device)
+            else categoryName(route.category)
+    }
+
+    private fun refreshDevices(sync: EqualizerSync?, state: OutputState) {
+        val items = mutableListOf<DeviceItem>()
+        fun note(res: Int, heading: Boolean = false) { items += DeviceItem("note:$res", getString(res), heading = heading) }
+        fun action(id: String, res: Int, run: () -> Unit) { items += DeviceItem(id, getString(res), action = run) }
+        note(R.string.eq_phone, heading = true)
+        if (Build.VERSION.SDK_INT < 28) {
+            renderDevices(items)
+            return
+        }
+        val canRead = OutputRoute.canReadBluetoothAddress(requireContext())
+        val token = sync?.sessionToken
+        val signedIn = sync != null && token != null && sync.isCurrentSession(token)
+        val bindings = if (signedIn) sync.routePresets else emptyMap()
+        val codec = sync?.routeKeys
+        val loading = sync == null || sync.loadingRoutes || (sync.loadingPresets && sync.presets.isEmpty())
+        if (sync != null && !signedIn) note(R.string.eq_sign_in)
+        else if (signedIn && codec?.phoneId == null) note(R.string.eq_no_phone_id)
+        if (loading) note(R.string.eq_loading)
+        if (sync?.routeLoadFailed == true || sync?.presetLoadFailed == true) {
+            if (sync.routeLoadFailed) note(R.string.eq_load_error)
+            if (sync.presetLoadFailed) note(R.string.eq_preset_load_error)
+            action("retry-load", R.string.eq_retry, sync::retryLoads)
+        }
+        if (sync?.failedRoute != null) {
+            note(R.string.eq_save_error)
+            action("retry-save", R.string.eq_retry, sync::retryRouteMutation)
+        }
+        val selected = state.selected?.takeIf { canRead || it.deviceKey == null }
+        if (selected == null && !state.remote) note(R.string.eq_unknown)
+        val connected = (listOfNotNull(selected) + state.devices.filter { canRead || it.deviceKey == null } +
+            OutputRoute("speaker", null, null)).distinctBy { it.routeKey }
+        val connectedKeys = connected.mapTo(mutableSetOf()) { it.routeKey }
+        val connectedActual = state.devices.mapTo(mutableSetOf()) { it.routeKey }
+        val saved = bindings.values.mapNotNull { binding ->
+            val part = codec?.localPart(binding.routeKey) ?: return@mapNotNull null
+            OutputRoute.fromKey(part)?.takeIf { route ->
+                part !in connectedKeys && if (route.deviceKey != null) canRead else connected.none { it.category == route.category }
+            }?.let { route -> if (route.deviceKey != null) route.copy(label = binding.routeLabel) else route }
+        }
+        val allNamed = connected + saved
+        val totals = allNamed.groupingBy(::routeTitle).eachCount()
+        val used = mutableMapOf<String, Int>()
+        fun named(route: OutputRoute): String {
+            val title = routeTitle(route)
+            if (totals[title] == 1 || title !in totals) return title
+            val number = (used[title] ?: 0) + 1
+            used[title] = number
+            return getString(R.string.eq_numbered_device, title, categoryName(route.category), number)
+        }
+        fun row(route: OutputRoute, status: Int? = null) {
+            val key = codec?.scoped(route)
+            val title = named(route)
+            val binding = bindings[key]
+            val own = binding?.let { rule -> sync?.presets?.firstOrNull { it.id == rule.presetId }?.name }
+            val fallback = if (route.deviceKey != null) bindings[codec?.scoped(route.copy(deviceKey = null))]
+                ?.let { rule -> sync?.presets?.firstOrNull { it.id == rule.presetId }?.name } else null
+            val pending = key != null && sync?.isRoutePending(key) == true
+            val summary = when {
+                pending -> getString(R.string.eq_saving)
+                own != null -> getString(R.string.eq_preset, own)
+                signedIn && key != null -> getString(R.string.eq_assign)
+                else -> getString(R.string.eq_global)
+            }
+            val headline = status?.let { getString(R.string.eq_row, title, getString(it)) } ?: title
+            val scope = if (route.deviceKey == null && route.category != "speaker") getString(R.string.eq_scope) else null
+            val inherited = fallback?.takeIf { !pending && own == null }?.let { getString(R.string.eq_by_type, it) }
+            val text = listOfNotNull(headline, summary, inherited, scope).joinToString("\n")
+            val tap = if (signedIn && key != null && !pending && !loading) {
+                { openSheet(Target(key, route, title, sync, token)) }
+            } else null
+            val description = if (tap == null) null else if (binding == null) getString(R.string.eq_assign)
+                else getString(R.string.eq_change_for, title)
+            items += DeviceItem("route:${route.routeKey}", text, description, action = tap)
+        }
+        connected.forEach {
+            row(it, when {
+                it.routeKey == selected?.routeKey -> if (state.confirmed) R.string.eq_in_use else R.string.eq_likely
+                it.category != "speaker" && it.routeKey in connectedActual -> R.string.eq_connected
+                else -> null
+            })
+        }
+        if (saved.isNotEmpty()) {
+            note(R.string.eq_saved, heading = true)
+            saved.forEach { row(it, R.string.eq_disconnected) }
+        }
+        val displayedKeys = connectedKeys + saved.map { it.routeKey }
+        val typeRules = CATEGORIES.filterNot(displayedKeys::contains)
+        if (typeRules.isNotEmpty()) {
+            note(R.string.eq_types, heading = true)
+            typeRules.forEach { row(OutputRoute(it, null, null)) }
+        }
+        if (!canRead && signedIn && codec?.phoneId != null) {
+            note(R.string.eq_bt_hint)
+            action("bluetooth-permission", R.string.equalizer_route_bluetooth_permission) {
+                bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }
+        if (signedIn) {
+            val legacy = bindings.values.mapNotNull { binding ->
+                val target = codec?.copyTarget(binding.routeKey, canRead) ?: return@mapNotNull null
+                val route = OutputRoute.fromKey(binding.routeKey)?.copy(label = binding.routeLabel) ?: return@mapNotNull null
+                if (!sync.isRoutePending(target) && bindings[target]?.presetId == binding.presetId) return@mapNotNull null
+                Triple(binding, target, route)
+            }
+            if (legacy.isNotEmpty()) {
+                note(R.string.eq_legacy, heading = true)
+                note(R.string.eq_legacy_hint)
+                legacy.forEach { (binding, target, route) ->
+                    val current = bindings[target]
+                    val title = routeTitle(route)
+                    val pending = sync.isRoutePending(target)
+                    val text = listOf(title, getString(R.string.eq_preset, current?.presetName ?: binding.presetName),
+                        getString(when {
+                            pending -> R.string.eq_saving
+                            current != null -> R.string.eq_exists
+                            else -> R.string.eq_copy
+                        })).joinToString("\n")
+                    val tap: (() -> Unit)? = if (pending || loading) null else ({
+                        if (valid(Target(target, route, title, sync, token))) {
+                            if (current == null) sync.copyLegacy(binding.routeKey)
+                            else openSheet(Target(target, route.copy(label = current.routeLabel), title, sync, token))
+                        }
+                    })
+                    items += DeviceItem("legacy:${binding.routeKey}", text, action = tap)
+                }
+            }
+        }
+        renderDevices(items)
+    }
+
+    private fun renderDevices(items: List<DeviceItem>) {
+        val wanted = items.mapTo(mutableSetOf()) { it.id }
+        for (id in rows.keys.toList()) if (id !in wanted) devices.removeView(rows.remove(id))
+        val selectable = TypedValue().also {
+            requireContext().theme.resolveAttribute(android.R.attr.selectableItemBackground, it, true)
+        }.resourceId
+        items.forEachIndexed { index, item ->
+            val row = rows.getOrPut(item.id) { TextView(requireContext(), null, 0, R.style.BodyMedium) }
+            if (row.text.toString() != item.text) row.text = item.text
+            ViewCompat.setAccessibilityHeading(row, item.heading)
+            row.setPadding(dp(4), dp(if (item.heading) 16 else 8), dp(4), dp(8))
+            row.minimumHeight = if (item.action != null) dp(48) else 0
+            val background = if (item.action != null) selectable else 0
+            if (row.getTag(R.id.eq_devices) != background) {
+                row.setBackgroundResource(background)
+                row.setTag(R.id.eq_devices, background)
+            }
+            row.setOnClickListener(item.action?.let { run -> View.OnClickListener { run() } })
+            row.isClickable = item.action != null
+            row.isFocusable = item.action != null
+            row.contentDescription = item.actionLabel?.let { getString(R.string.eq_row, item.text, it) }
+            if (devices.indexOfChild(row) != index) {
+                val focused = row.hasFocus()
+                if (row.parent != null) devices.removeView(row)
+                devices.addView(row, index)
+                if (focused) row.requestFocus()
+            }
+        }
+    }
+
+    private fun valid(target: Target): Boolean = view != null && equalizerSync === target.sync &&
+        target.sync.isCurrentSession(target.token) &&
+        (target.route.deviceKey == null || OutputRoute.canReadBluetoothAddress(requireContext()))
+
+    private fun openSheet(target: Target) {
+        if (!valid(target)) return
+        sheet?.dismiss()
+        val context = requireContext()
+        val sync = target.sync
+        val current = sync.routePresets[target.key]
+        val body = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(24))
+        }
+        val dialog = BottomSheetDialog(context)
+        val heading = TextView(context, null, 0, R.style.BodyMedium).apply {
+            text = target.title
+            isFocusableInTouchMode = true
+            ViewCompat.setAccessibilityHeading(this, true)
+            ViewCompat.setAccessibilityPaneTitle(body, target.title)
+        }
+        body.addView(heading)
+        fun message(res: Int) { body.addView(TextView(context).apply { setText(res) }) }
+        fun button(res: Int, action: () -> Unit) {
+            body.addView(Button(context).apply {
+                setText(res)
+                minimumHeight = dp(48)
+                setOnClickListener { if (valid(target)) action() }
+            })
+        }
+        if (target.route.deviceKey == null && target.route.category != "speaker") message(R.string.eq_scope)
+        when {
+            sync.presets.isNotEmpty() -> sync.presets.forEach { preset ->
+                body.addView(RadioButton(context).apply {
+                    text = preset.name
+                    minimumHeight = dp(48)
+                    isChecked = current?.presetId == preset.id
+                    setOnClickListener {
+                        if (valid(target) && current?.presetId != preset.id) {
+                            sync.setRoutePreset(target.key, preset.id, safeLabel(target.route.label) ?: safeLabel(current?.routeLabel))
+                        }
+                        dialog.dismiss()
+                    }
+                })
+            }
+            sync.loadingPresets -> message(R.string.eq_loading)
+            sync.presetLoadFailed -> {
+                message(R.string.eq_preset_load_error)
+                button(R.string.eq_retry) { dialog.dismiss(); sync.retryLoads() }
+            }
+            else -> {
+                message(R.string.eq_no_presets)
+                button(R.string.eq_create) {
+                    draftTarget = target
+                    dialog.dismiss()
+                    tabs.getTabAt(0)?.select()
+                    savePresetButton.requestFocus()
+                }
+            }
+        }
+        if (current != null) button(R.string.equalizer_route_remove) {
+            sync.deleteRoutePreset(target.key)
+            dialog.dismiss()
+        }
+        dialog.setContentView(ScrollView(context).apply { addView(body) })
+        selectedTarget = target
+        sheet = dialog
+        dialog.setOnDismissListener {
+            if (sheet === dialog) {
+                selectedTarget = null
+                sheet = null
+                if (tabIndex == 1) rows["route:${target.route.routeKey}"]?.requestFocus()
+            }
+        }
+        dialog.show()
+        heading.requestFocus()
+    }
+
+    private fun createPreset(sync: EqualizerSync, name: String) {
+        val draft = draftTarget
+        sync.createPreset(name) completed@{ success ->
+            if (view == null || equalizerSync !== sync) return@completed
+            if (!success) {
+                Toast.makeText(requireContext(), R.string.eq_create_error, Toast.LENGTH_SHORT).show()
+            } else if (draft != null && draftTarget === draft && valid(draft)) {
+                draftTarget = null
+                tabs.getTabAt(1)?.select()
+                openSheet(draft)
+            }
+        }
     }
 
     private fun managePreset(preset: EqPreset) {
@@ -360,5 +642,8 @@ class EqualizerFragment : Fragment(R.layout.fragment_equalizer) {
 
     private companion object {
         const val STEPS_PER_DB = 100
+        const val SELECTED_TAB = "eq_selected_tab"
+        val CATEGORIES = listOf("speaker", "wired", "bluetooth", "usb")
+        val ADDRESS_LABEL = Regex("(?i)[0-9a-f]{2}(?:[:_.-][0-9a-f]{2}){5}|[0-9a-f]{12,}|(?:[0-9a-f]{8}-[0-9a-f-]{27,})")
     }
 }

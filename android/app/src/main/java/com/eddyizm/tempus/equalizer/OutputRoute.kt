@@ -47,20 +47,13 @@ data class OutputRoute(val category: String, val deviceKey: String?, val label: 
         }
 
         internal fun fromKey(key: String): OutputRoute? {
-            if (!ROUTE_KEY.matches(key)) return null
+            if (!LEGACY_ROUTE_KEY.matches(key)) return null
             val normalized = normalizeRouteKey(key)
-            return OutputRoute(normalized.substringBefore(':'), normalized.substringAfter(':', "")
-                .takeIf { it.isNotEmpty() }, null)
+            val category = normalized.substringBefore(':')
+            val detail = normalized.substringAfter(':', "").ifEmpty { null }
+            if (detail != null && (category != "bluetooth" || !BLUETOOTH_MAC.matches(detail) ||
+                    detail == "02:00:00:00:00:00")) return null
+            return OutputRoute(category, detail, null)
         }
     }
-}
-
-private val BLUETOOTH_MAC = Regex("(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
-internal val ROUTE_KEY = Regex("(?:speaker|wired|bluetooth|usb)(?::[A-Za-z0-9:._-]{1,120})?")
-
-internal fun normalizeRouteKey(key: String): String {
-    val detail = key.substringAfter(':', "")
-    return if (key.startsWith("bluetooth:") && BLUETOOTH_MAC.matches(detail)) {
-        "bluetooth:${detail.uppercase(Locale.ROOT)}"
-    } else key
 }

@@ -8,6 +8,7 @@ import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
+import retrofit2.http.Query
 
 internal interface EqualizerApi {
     @GET("api/equalizer/presets")
@@ -29,7 +30,7 @@ internal interface EqualizerApi {
     fun updateSettings(@Body body: RequestBody): Call<EqSettings>
 
     @GET("api/equalizer/route-presets")
-    fun routePresets(): Call<EqRoutePresetList>
+    fun routePresets(@Query("phone_id") phoneId: String?): Call<EqRoutePresetList>
 
     @PUT("api/equalizer/route-presets/{route_key}")
     fun putRoutePreset(@Path("route_key") routeKey: String, @Body body: EqRoutePresetUpdate): Call<EqRoutePreset>
